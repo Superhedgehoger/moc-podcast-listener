@@ -25,7 +25,7 @@ if [ $# -lt 1 ]; then
     echo "🎧 播客代听助手"
     echo ""
     echo "用法:"
-    echo "  $0 <播客链接或名称>"
+    echo "  $0 [--force-asr | --refresh] <播客链接或名称>"
     echo ""
     echo "示例:"
     echo "  $0 'https://www.xiaoyuzhoufm.com/episode/xxxxxxxxxxxxxxxxxxxxxxxx'"
@@ -54,7 +54,7 @@ if [ $# -lt 1 ]; then
     exit 1
 fi
 
-# 允许 OpenClaw/IM 将“标题 URL”拆成多个参数，Python 入口会再次解析富文本。
+# 将选项和标题/URL 参数交给 Python；入口会还原富文本输入。
 URL="$*"
 
 log "检查环境..."
@@ -107,7 +107,7 @@ log "=================================="
 
 RESULT_JSON_FILE="$(mktemp -t moc-podcast-result.XXXXXX)"
 trap 'rm -f "$RESULT_JSON_FILE"' EXIT
-RESULT_JSON="$RESULT_JSON_FILE" "$PYTHON_BIN" "$PYTHON_SCRIPT" "$URL"
+RESULT_JSON="$RESULT_JSON_FILE" "$PYTHON_BIN" "$PYTHON_SCRIPT" "$@"
 
 read_result() {
     "$PYTHON_BIN" -c 'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get(sys.argv[2], ""))' \

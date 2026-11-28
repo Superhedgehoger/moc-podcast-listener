@@ -1,0 +1,4 @@
+include *.py *.sh
+recursive-include references *.md
+recursive-include scripts *.py
+recursive-include skills SKILL.md

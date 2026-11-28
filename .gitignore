@@ -39,3 +39,7 @@ output/
 *_media-manifest.json
 .jobs/
 链接快照/
+
+/build/
+/dist/
+/*.egg-info/

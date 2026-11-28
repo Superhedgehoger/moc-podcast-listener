@@ -19,6 +19,7 @@ import html
 from html.parser import HTMLParser
 import hashlib
 import ipaddress
+from itertools import chain
 import json
 import os
 import re
@@ -29,17 +30,19 @@ import sys
 import tempfile
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, quote, urljoin, urlparse
+from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 import xml.etree.ElementTree as ET
 
 from knowledge_base import (
     PERSONAL_NOTES_FILENAME,
     ensure_episode_knowledge_files,
+    indexed_episodes,
+    knowledge_index_lock,
     rebuild_knowledge_index,
     validate_knowledge,
 )
@@ -51,6 +54,9 @@ from shownotes_links import (
     update_link_archive,
 )
 from version import __version__
+from moc_podcast.asr import language_hint, sentence_segments
+from moc_podcast.evidence import paragraph_segments
+from moc_podcast.transcripts import matching_video, parse_ttml, same_episode_audio, score_transcript, show_notes_tracks
 
 
 DEFAULT_OUTPUT_DIR = Path.home() / "Documents" / "播客总结"
@@ -93,6 +99,11 @@ def warn(msg: str) -> None:
 
 def error(msg: str) -> None:
     print(f"[ERROR] {msg}", file=sys.stderr)
+
+
+def keep_audio_enabled(args: Any) -> bool:
+    """Preserve source audio unless cleanup is explicitly requested."""
+    return bool(getattr(args, "keep_audio", False)) or os.environ.get("KEEP_AUDIO", "1") != "0"
 
 
 def run_command(
@@ -170,6 +181,7 @@ def open_safe_http(
     method: str = "GET",
     headers: dict[str, str] | None = None,
     timeout: int = 40,
+    deadline: float | None = None,
 ):
     """Open an HTTP URL after validating every redirect target."""
     current_url = url
@@ -186,7 +198,10 @@ def open_safe_http(
             raise ValueError(reason or "unsafe URL")
         request = Request(current_url, headers=request_headers, method=method)
         try:
-            response = opener.open(request, timeout=timeout)
+            remaining = deadline - time.monotonic() if deadline is not None else timeout
+            if remaining <= 0:
+                raise TimeoutError("transcript discovery budget exhausted")
+            response = opener.open(request, timeout=min(timeout, remaining))
         except HTTPError as exc:
             if exc.code not in HTTP_REDIRECT_CODES:
                 raise
@@ -225,6 +240,7 @@ def download_http_resource(
     referer: str | None = None,
     request_headers: dict[str, str] | None = None,
     resume: bool = False,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     """Download one HTTP resource with redirect validation and bounded streaming."""
     fetched_at = iso_timestamp()
@@ -240,6 +256,7 @@ def download_http_resource(
             url,
             headers=headers,
             timeout=timeout,
+            **({"deadline": deadline} if deadline is not None else {}),
         )
         with response:
             status = int(getattr(response, "status", response.getcode()))
@@ -253,7 +270,9 @@ def download_http_resource(
             written = total_before
             with output_path.open(mode) as handle:
                 while True:
-                    chunk = response.read(1024 * 1024)
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise TimeoutError("transcript discovery budget exhausted")
+                    chunk = response.read1(64 * 1024) if deadline is not None and hasattr(response, "read1") else response.read(1024 * 1024)
                     if not chunk:
                         break
                     written += len(chunk)
@@ -2129,6 +2148,7 @@ def ytdlp_transcript_candidates(info_json: dict[str, Any]) -> list[dict[str, Any
         "srt": "application/x-subrip",
         "json": "application/json",
         "json3": "application/json",
+        "ttml": "application/ttml+xml",
     }
     candidates: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -2152,7 +2172,7 @@ def ytdlp_transcript_candidates(info_json: dict[str, Any]) -> list[dict[str, Any
                 extension = str(entry.get("ext") or "").lower()
                 media_type = media_types.get(extension)
                 source_url = str(entry["url"])
-                if not media_type or source_url in seen:
+                if not media_type or source_url in seen or (extension == "ttml" and kind == "platform_auto"):
                     continue
                 seen.add(source_url)
                 raw_headers = entry.get("http_headers") or info_json.get("http_headers") or {}
@@ -2821,8 +2841,8 @@ def get_audio_duration(audio_path: Path) -> float:
 def build_initial_prompt(info: dict[str, Any]) -> str:
     names = "、".join(info.get("guests") or [])
     if names:
-        return f"以下是中文播客对话，说话人可能包括：{names}。请特别保留人名、书名、产品名和专业术语。"
-    return f"以下是中文播客《{info['title']}》的对话。请特别保留人名、书名、产品名和专业术语。"
+        return f"以下是播客对话，说话人可能包括：{names}。请特别保留人名、书名、产品名和专业术语。"
+    return f"以下是播客《{info['title']}》的对话。请特别保留人名、书名、产品名和专业术语。"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -3007,11 +3027,12 @@ def publisher_transcript_extension(media_type: str, url: str) -> str:
         "application/json+transcript": ".json",
         "text/html": ".html",
         "text/plain": ".txt",
+        "application/ttml+xml": ".ttml",
     }
     if normalized in mapping:
         return mapping[normalized]
     suffix = Path(urlparse(url).path).suffix.lower()
-    return suffix if suffix in {".vtt", ".srt", ".json", ".html", ".htm", ".txt"} else ".txt"
+    return suffix if suffix in {".vtt", ".srt", ".json", ".html", ".htm", ".txt", ".ttml", ".dfxp"} else ".txt"
 
 
 def parse_publisher_transcript(path: Path, media_type: str) -> tuple[str, list[dict[str, Any]]]:
@@ -3026,9 +3047,40 @@ def parse_publisher_transcript(path: Path, media_type: str) -> tuple[str, list[d
         return clean_transcript_text("\n".join(item["text"] for item in segments)), segments
     if "json" in normalized or suffix == ".json":
         return parse_json_transcript(document)
+    if normalized == "application/ttml+xml" or suffix in {".ttml", ".dfxp"}:
+        return parse_ttml(document)
     if normalized == "text/html" or suffix in {".html", ".htm"}:
         return clean_transcript_text(clean_text(document)), []
     return clean_transcript_text(document), []
+
+
+def cross_platform_transcripts(info: dict[str, Any], deadline: float):
+    if info.get("source") in {"youtube", "local_media"} or float(info.get("duration_minutes") or 0) <= 20:
+        return
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.25 or not shutil.which("yt-dlp"):
+        return
+    query = f"{info.get('show_title', '')} {info.get('title', '')}".strip()
+    if not query:
+        return
+    try:
+        result = run_command(
+            ["yt-dlp", "--no-playlist", "--skip-download", "--dump-json", f"ytsearch3:{query}"],
+            timeout=min(5, remaining),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return
+    if result.returncode:
+        return
+    for row in result.stdout.splitlines()[:3]:
+        try:
+            video = json.loads(row)
+            if not isinstance(video, dict) or not matching_video(info, video):
+                continue
+        except (ValueError, TypeError):
+            continue
+        for track in ytdlp_transcript_candidates({"subtitles": video.get("subtitles"), "http_headers": video.get("http_headers")}):
+            yield {**track, "kind": "cross_platform_manual", "video_id": video.get("id")}
 
 
 def load_publisher_transcript(
@@ -3041,45 +3093,76 @@ def load_publisher_transcript(
         for item in info.get("transcripts") or []
         if isinstance(item, dict) and item.get("url") and item.get("type")
     ]
-    if not candidates:
+    discovery = info.get("transcript_discovery")
+    deadline = time.monotonic() + 8 if discovery else None
+    if discovery:
+        candidates.extend(show_notes_tracks(info))
+    if not candidates and not discovery:
         return None
 
-    preferred_language = str(info.get("language") or "").lower()
+    preferred_language = str(info.get("language") or "").lower().replace("_", "-").split("-", 1)[0]
+    source_priority = {"publisher": 3, "platform_manual": 2, "platform_auto": 1}
     type_scores = {
         "text/vtt": 50,
         "application/x-subrip": 45,
         "text/srt": 45,
         "application/json": 40,
         "application/json+transcript": 40,
+        "application/ttml+xml": 42,
         "text/plain": 25,
         "text/html": 20,
     }
 
-    def candidate_score(candidate: dict[str, Any]) -> int:
-        score = type_scores.get(str(candidate.get("type") or "").lower(), 0)
-        kind = str(candidate.get("kind") or "")
-        if kind == "platform_manual":
-            score += 100
-        elif kind == "platform_auto":
-            score += 20
+    def candidate_language(candidate: dict[str, Any]) -> str:
+        return str(candidate.get("language") or "").lower().replace("_", "-").split("-", 1)[0]
+
+    def candidate_score(candidate: dict[str, Any]) -> tuple[int, bool, int]:
+        kind = str(candidate.get("kind") or "publisher")
+        media_type = str(candidate["type"]).lower().split(";", 1)[0].strip()
+        format_score = type_scores.get(media_type, 0)
         if str(candidate.get("rel") or "").lower() == "captions":
-            score += 10
-        language = str(candidate.get("language") or "").lower()
-        if preferred_language and language.startswith(preferred_language.split("-", 1)[0]):
-            score += 5
-        return score
+            format_score += 10
+        return source_priority.get(kind, 0), candidate_language(candidate) == preferred_language, format_score
 
     max_bytes = int(os.environ.get("PUBLISHER_TRANSCRIPT_MAX_BYTES", str(100 * 1024 * 1024)))
-    for index, candidate in enumerate(sorted(candidates, key=candidate_score, reverse=True), start=1):
+    attempts: list[dict[str, Any]] = []
+    info["transcript_attempts"] = attempts
+    untimed: tuple[dict[str, Any], dict[str, Any]] | None = None
+    candidates.sort(key=candidate_score, reverse=True)
+
+    def cross_platform():
+        if deadline is not None and not (untimed and discovery == "standard"):
+            yield from cross_platform_transcripts(info, deadline)
+
+    visited: set[str] = set()
+    for index, candidate in enumerate(chain(candidates, cross_platform()), start=1):
         source_url = str(candidate["url"])
+        if source_url in visited:
+            continue
+        visited.add(source_url)
         media_type = str(candidate["type"])
+        kind = str(candidate.get("kind") or "publisher")
+        attempt = {"kind": kind, "url": source_url}
+        attempts.append(attempt)
+        if deadline is not None and time.monotonic() >= deadline:
+            attempt["result"] = "budget_exhausted"
+            break
+        language = candidate_language(candidate)
+        if re.fullmatch(r"[a-z]{2}", preferred_language) and re.fullmatch(r"[a-z]{2}", language) and language != preferred_language:
+            attempt["result"] = "language_mismatch"
+            continue
         extension = publisher_transcript_extension(media_type, source_url)
-        source_path = transcript_dir / f"publisher-{index:02d}{extension}"
+        url_hash = hashlib.sha256(source_url.encode("utf-8")).hexdigest()[:16]
+        download_path = transcript_dir / f".publisher-{os.getpid()}-{index:02d}{extension}"
+        request_deadline = deadline
+        if deadline is not None and kind != "cross_platform_manual":
+            request_deadline = min(deadline, time.monotonic() + (1 if candidate.get("discovery") == "show_notes" else 2))
         downloaded = download_http_resource(
             source_url,
-            source_path,
+            download_path,
             max_bytes=max_bytes,
             timeout=120,
+            **({"deadline": request_deadline} if request_deadline is not None else {}),
             referer=str(info.get("url") or "") or None,
             request_headers=(
                 candidate.get("_http_headers")
@@ -3088,28 +3171,40 @@ def load_publisher_transcript(
             ),
         )
         if not downloaded.get("ok"):
+            attempt["result"] = "download_failed"
             warn(f"发布方转录获取失败，将尝试下一格式: {source_url} ({downloaded.get('error')})")
-            source_path.unlink(missing_ok=True)
+            download_path.unlink(missing_ok=True)
             continue
         try:
-            text, segments = parse_publisher_transcript(source_path, media_type)
+            text, segments = parse_publisher_transcript(download_path, media_type)
         except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as exc:
+            attempt["result"] = "parse_failed"
             warn(f"发布方转录解析失败，将尝试下一格式: {source_url} ({exc})")
-            source_path.unlink(missing_ok=True)
+            download_path.unlink(missing_ok=True)
             continue
         if len(text) < 20:
+            attempt["result"] = "too_short"
             warn(f"发布方转录内容过短，将尝试下一格式: {source_url}")
-            source_path.unlink(missing_ok=True)
+            download_path.unlink(missing_ok=True)
             continue
         quality_issue = transcription_quality_issue(
             {"text": text, "segments": segments},
             float(info.get("duration_minutes") or 0.0),
         )
-        if quality_issue:
+        quality = score_transcript(text, segments, float(info.get("duration_minutes") or 0), kind,
+                                   expected_language=info.get("language"))
+        if discovery:
+            attempt["quality"] = quality
+        if quality_issue or (discovery and not quality["accepted"]):
+            quality_issue = quality_issue or ", ".join(quality["reasons"]) or "score below threshold"
+            attempt.update(result="quality_failed", detail=quality_issue)
             warn(f"发布方转录完整性检查未通过，将尝试下一格式: {quality_issue}")
-            source_path.unlink(missing_ok=True)
+            download_path.unlink(missing_ok=True)
             continue
 
+        content_hash = file_sha256(download_path)[:16]
+        source_path = transcript_dir / f"publisher-{url_hash}-{content_hash}{extension}"
+        os.replace(download_path, source_path)
         source = {
             **{key: value for key, value in candidate.items() if key != "_http_headers"},
             **downloaded,
@@ -3117,8 +3212,7 @@ def load_publisher_transcript(
             "segment_count": len(segments),
             "kind": candidate.get("kind") or "publisher",
         }
-        info["publisher_transcript"] = source
-        return {
+        transcription = {
             "text": text,
             "segments": segments,
             "language": candidate.get("language") or info.get("language") or "unknown",
@@ -3127,8 +3221,24 @@ def load_publisher_transcript(
             "source_kind": candidate.get("kind") or "publisher",
             "source_url": source_url,
             "source_path": str(source_path),
+            "timestamp_aligned": kind != "cross_platform_manual" and transcript_has_valid_timestamps(segments),
+            "quality": quality,
             "initial_prompt": "",
         }
+        if transcript_has_valid_timestamps(segments) and (kind != "cross_platform_manual" or discovery == "standard"):
+            attempt["result"] = "selected"
+            info["publisher_transcript"] = source
+            return transcription
+        attempt["result"] = "missing_timestamps"
+        if untimed is None:
+            transcription["segments"] = []
+            untimed = transcription, source
+            info["untimed_publisher_transcript"] = source
+    if untimed:
+        transcription, source = untimed
+        if discovery == "standard" or not info.get("audio_url"):
+            info["publisher_transcript"] = source
+            return transcription
     return None
 
 
@@ -3340,7 +3450,7 @@ def transcribe_with_sensevoice(audio_path: Path) -> dict[str, Any] | None:
             return None
 
         # FunASR 返回 [{"text": "...", "timestamp": [...]}] 格式
-        raw_text = result[0].get("text", "")
+        raw_text = "\n".join(str(row.get("text") or "") for row in result)
         if not raw_text.strip():
             warn("[SenseVoice] 转录文本为空")
             return None
@@ -3348,10 +3458,14 @@ def transcribe_with_sensevoice(audio_path: Path) -> dict[str, Any] | None:
         clean_text = clean_transcript_text(raw_text)
         log(f"[SenseVoice] 转录完成，字符数: {len(clean_text)}")
 
+        segments = sentence_segments([entry for row in result for entry in (row.get("sentence_info") or [])], clean_transcript_text)
+        # Do not attach a partial or unrelated sentence timeline to the transcript.
+        if segments and "".join(clean_text.split()) != "".join("".join(seg["text"].split()) for seg in segments):
+            segments = []
         return {
             "text": clean_text,
-            "segments": [],                 # SenseVoice 段落时间戳可从 result[0]["timestamp"] 读取
-            "language": result[0].get("language", "zh"),
+            "segments": segments,
+            "language": result[0].get("language") or "unknown",
             "model": f"sensevoice-{SENSEVOICE_MODEL_ID}",
             "initial_prompt": "",           # SenseVoice 不支持 initial_prompt
         }
@@ -3444,7 +3558,9 @@ def transcribe_sensevoice_with_vad(wav_path: Path) -> dict[str, Any] | None:
         "initial_prompt": "",
     }
 
-def transcribe_with_whisper(audio_path: Path, model_name: str, initial_prompt: str) -> dict[str, Any] | None:
+def transcribe_with_whisper(
+    audio_path: Path, model_name: str, initial_prompt: str, *, language: str | None = None,
+) -> dict[str, Any] | None:
     log(f"开始 Whisper 转录 (模型: {model_name})...")
     # 优先使用 faster-whisper（4-8x 加速，避免 CPU large-v3 崩溃）
     try:
@@ -3454,7 +3570,7 @@ def transcribe_with_whisper(audio_path: Path, model_name: str, initial_prompt: s
         log("转录中，请耐心等待...")
         segments_iter, info = model.transcribe(
             str(audio_path),
-            language="zh",
+            language=language_hint(language),
             initial_prompt=initial_prompt,
             beam_size=5,
             vad_filter=False,  # 关闭 VAD 避免误切
@@ -3485,14 +3601,14 @@ def transcribe_with_whisper(audio_path: Path, model_name: str, initial_prompt: s
         log("转录中，请耐心等待...")
         result = model.transcribe(
             str(audio_path),
-            language="zh",
+            language=language_hint(language),
             initial_prompt=initial_prompt,
             verbose=True,
         )
         return {
             "text": result.get("text", "").strip(),
             "segments": result.get("segments", []),
-            "language": result.get("language", "zh"),
+            "language": result.get("language") or "unknown",
             "model": model_name,
             "initial_prompt": initial_prompt,
         }
@@ -3508,6 +3624,8 @@ def transcribe_with_stitch(
     audio_path: Path,
     preferred_model: str,
     initial_prompt: str,
+    *,
+    language: str | None = None,
 ) -> dict[str, Any] | None:
     """将长音频切成两半，分别用 SenseVoice 与 Whisper 转录后拼接。
 
@@ -3515,15 +3633,16 @@ def transcribe_with_stitch(
     再用 faster-whisper/openai-whisper 处理后半段。任一引擎不可用时，
     该半段会尝试另一条链路；不依赖手工 CLI，也不会把两段结果静默丢失。
     """
+    options = {"language": language} if language else {}
     duration_seconds = get_audio_duration(audio_path) * 60
     if duration_seconds <= 0:
         warn("stitch 无法读取音频时长，回退到 Whisper 链路")
-        return transcribe_with_whisper(audio_path, preferred_model, initial_prompt)
+        return transcribe_with_whisper(audio_path, preferred_model, initial_prompt, **options)
 
     # 短音频不需要跨引擎拼接，避免切分边界反而损失上下文。
     if duration_seconds < 20 * 60:
         log("stitch 音频短于 20 分钟，直接使用 Whisper 链路")
-        return transcribe_with_whisper(audio_path, preferred_model, initial_prompt)
+        return transcribe_with_whisper(audio_path, preferred_model, initial_prompt, **options)
 
     midpoint = duration_seconds / 2
     tmp_dir = Path(tempfile.mkdtemp(prefix=f"_stitch_{audio_path.stem}_", dir=str(audio_path.parent)))
@@ -3550,9 +3669,9 @@ def transcribe_with_stitch(
         first = transcribe_with_sensevoice(first_path)
         if not first or not first.get("text"):
             warn("stitch 前半段 SenseVoice 失败，改用 Whisper")
-            first = transcribe_with_whisper(first_path, preferred_model, initial_prompt)
+            first = transcribe_with_whisper(first_path, preferred_model, initial_prompt, **options)
 
-        second = transcribe_with_whisper(second_path, preferred_model, initial_prompt)
+        second = transcribe_with_whisper(second_path, preferred_model, initial_prompt, **options)
         if not second or not second.get("text"):
             warn("stitch 后半段 Whisper 失败，改用 SenseVoice")
             second = transcribe_with_sensevoice(second_path)
@@ -3562,7 +3681,8 @@ def transcribe_with_stitch(
 
         segments = list(first.get("segments") or [])
         offset_segments = []
-        for segment in second.get("segments") or []:
+        second_segments = second.get("segments") or []
+        for segment in second_segments:
             adjusted = dict(segment)
             adjusted["start"] = float(adjusted.get("start", 0)) + midpoint
             adjusted["end"] = float(adjusted.get("end", 0)) + midpoint
@@ -3571,7 +3691,7 @@ def transcribe_with_stitch(
 
         return {
             "text": f"{first['text'].strip()}\n{second['text'].strip()}".strip(),
-            "segments": segments,
+            "segments": segments if first.get("segments") and second_segments else [],
             "language": second.get("language") or first.get("language") or "zh",
             "model": f"stitch({first.get('model', 'sensevoice')} + {second.get('model', 'whisper')})",
             "initial_prompt": initial_prompt,
@@ -3579,6 +3699,21 @@ def transcribe_with_stitch(
     finally:
         import shutil
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def transcript_has_valid_timestamps(segments: list[dict[str, Any]]) -> bool:
+    if not segments:
+        return False
+    previous = -1.0
+    for segment in segments:
+        try:
+            start, end = float(segment["start"]), float(segment["end"])
+        except (KeyError, TypeError, ValueError):
+            return False
+        if not (0 <= start <= end < float("inf") and start >= previous):
+            return False
+        previous = start
+    return True
 
 
 def transcription_quality_issue(
@@ -3614,6 +3749,10 @@ def transcribe_with_fallback(
     initial_prompt: str,
     engine: str = "sensevoice",
     duration_minutes: float = 0.0,
+    *,
+    language: str | None = None,
+    require_timestamps: bool = False,
+    mlx_prompt: str = "",
 ) -> dict[str, Any] | None:
     """三层引擎路由：SenseVoice (主力) → faster-whisper → openai-whisper。
 
@@ -3621,15 +3760,39 @@ def transcribe_with_fallback(
     - "sensevoice"（默认）：先尝试 SenseVoice-Small，失败后自动降级 Whisper
     - "whisper"：跳过 SenseVoice，直接走 Whisper 链路（纯英文/生僻技术内容推荐）
     - "stitch"：长音频前半段 SenseVoice、后半段 Whisper，失败时逐段互相回退
+    - "mlx"：Apple Silicon 本地 MLX Whisper。不可用时回退本地 Whisper
 
     通过环境变量 ASR_ENGINE=whisper 可在外部强制指定引擎。
     """
+    options = {"language": language} if language else {}
+
+    def accept(result):
+        issue = transcription_quality_issue(result, duration_minutes)
+        if not issue and require_timestamps and not transcript_has_valid_timestamps(result.get("segments") or []):
+            return "缺少有效的时间戳分段"
+        return issue
+
+    mlx_failure = None
+    if engine == "mlx":
+        from moc_podcast.mlx_asr import MLXASRError, transcribe
+
+        try:
+            result = transcribe(audio_path, duration=(duration_minutes or get_audio_duration(audio_path)) * 60,
+                                language=language, prompt=mlx_prompt)
+            issue = accept(result)
+            if issue:
+                raise MLXASRError(issue)
+            return result
+        except MLXASRError as exc:
+            mlx_failure = str(exc)
+            warn(f"MLX ASR 未完成，切换本地 Whisper：{mlx_failure}")
+
     if engine == "stitch":
         log("转录引擎：stitch（SenseVoice + Whisper 分段拼接）")
-        stitched = transcribe_with_stitch(audio_path, preferred_model, initial_prompt)
+        stitched = transcribe_with_stitch(audio_path, preferred_model, initial_prompt, **options)
         if stitched and stitched.get("text"):
             stitched["text"] = clean_transcript_text(stitched["text"])
-            issue = transcription_quality_issue(stitched, duration_minutes)
+            issue = accept(stitched)
             if not issue:
                 return stitched
             warn(f"stitch 输出完整性检查未通过：{issue}")
@@ -3642,7 +3805,7 @@ def transcribe_with_fallback(
         if sv_result and sv_result.get("text"):
             # 对 SenseVoice 输出执行二次清洗，确保格式统一
             sv_result["text"] = clean_transcript_text(sv_result["text"])
-            issue = transcription_quality_issue(sv_result, duration_minutes)
+            issue = accept(sv_result)
             if not issue:
                 return sv_result
             warn(f"SenseVoice 输出完整性检查未通过：{issue}；自动降级 Whisper")
@@ -3656,12 +3819,15 @@ def transcribe_with_fallback(
             models.append(fallback)
 
     for model_name in models:
-        result = transcribe_with_whisper(audio_path, model_name, initial_prompt)
+        result = transcribe_with_whisper(audio_path, model_name, initial_prompt, **options)
         if result and result.get("text"):
             # 对 Whisper 输出也执行统一清洗（去多余空白、统一换行）
             result["text"] = clean_transcript_text(result["text"])
-            issue = transcription_quality_issue(result, duration_minutes)
+            issue = accept(result)
             if not issue:
+                if mlx_failure:
+                    result["asr_provider"] = "local"
+                    result["asr_diagnostics"] = {"mlx_fallback": mlx_failure}
                 return result
             warn(f"Whisper {model_name} 输出完整性检查未通过：{issue}")
         if model_name != models[-1]:
@@ -3679,6 +3845,76 @@ def target_summary_words(duration_minutes: float) -> int:
     if duration_minutes < 90:
         return 3000
     return 4000
+
+
+REPORT_SYNTHESIS_SECTIONS = (
+    "内容摘要",
+    "内容大纲",
+    "核心观点",
+    "详细总结",
+    "关键洞察与证据",
+    "关键引述",
+    "背景与术语",
+    "实用资源",
+    "延伸思考与局限",
+)
+
+
+def report_section_minimums(duration_minutes: float, mode: str | None = None) -> dict[str, int]:
+    """Coverage floors that reject short/template sections.
+
+    These are deliberately section-specific: a long Show Notes archive or a
+    large quote dump must not make a thin synthesis look complete.
+    """
+    if mode == "standard":
+        return dict(zip(REPORT_SYNTHESIS_SECTIONS, (45, 35, 80, 110, 60, 16, 24, 14, 26)))
+    if duration_minutes < 30:
+        return {
+            "内容摘要": 180,
+            "内容大纲": 180,
+            "核心观点": 300,
+            "详细总结": 700,
+            "关键洞察与证据": 300,
+            "关键引述": 250,
+            "背景与术语": 120,
+            "实用资源": 80,
+            "延伸思考与局限": 120,
+        }
+    if duration_minutes < 60:
+        return {
+            "内容摘要": 250,
+            "内容大纲": 250,
+            "核心观点": 450,
+            "详细总结": 1200,
+            "关键洞察与证据": 450,
+            "关键引述": 350,
+            "背景与术语": 150,
+            "实用资源": 100,
+            "延伸思考与局限": 180,
+        }
+    if duration_minutes < 90:
+        return {
+            "内容摘要": 300,
+            "内容大纲": 300,
+            "核心观点": 600,
+            "详细总结": 1800,
+            "关键洞察与证据": 600,
+            "关键引述": 450,
+            "背景与术语": 200,
+            "实用资源": 120,
+            "延伸思考与局限": 220,
+        }
+    return {
+        "内容摘要": 350,
+        "内容大纲": 350,
+        "核心观点": 750,
+        "详细总结": 2400,
+        "关键洞察与证据": 750,
+        "关键引述": 550,
+        "背景与术语": 250,
+        "实用资源": 150,
+        "延伸思考与局限": 250,
+    }
 
 
 def safe_filename(title: str, fallback: str) -> str:
@@ -3759,13 +3995,20 @@ def build_agent_instruction(
     job_id: str | None = None,
     job_status_path: Path | None = None,
     job_result_path: Path | None = None,
+    report_path: Path | None = None,
+    workflow_mode: str | None = None,
+    evidence_mode: str = "timestamp",
 ) -> str:
     duration = info.get("duration_minutes", 0.0)
     target_words = target_summary_words(duration)
     guests_text = ", ".join(info.get("guests") or []) or "未自动识别"
-    report_path = output_dir / "总结稿" / f"{combined_name}_详细总结.md"
+    report_path = report_path or output_dir / "总结稿" / f"{combined_name}_详细总结.md"
     workflow_path = Path(__file__).with_name("references") / "report-workflow.md"
     knowledge_workflow_path = Path(__file__).with_name("references") / "knowledge-workflow.md"
+    low_context_path = Path(__file__).with_name("references") / "low-context-workflow.md"
+    summary_script = Path(__file__).with_name("podcast-summary.py").resolve()
+    result_target = str(job_result_path) if job_result_path else "<RESULT_JSON>"
+    summary_command = f'"{sys.executable}" "{summary_script}"'
     job_lines = ""
     verification_step = ""
     if job_id:
@@ -3780,7 +4023,22 @@ def build_agent_instruction(
             f'   "{sys.executable}" "{Path(__file__).resolve()}" '
             f'--output-dir "{output_dir}" --verify "{job_id}" --require-report\n'
         )
-    return f"""请按 SKILL.md 和报告工作流继续完成播客总结。
+    if workflow_mode:
+        citation = ("使用 [段落 N] 原文证据，不生成时间戳。" if evidence_mode == "paragraph"
+                    else "引述时间必须来自原始分段。")
+        return f"""# 播客总结任务
+
+- 模式：{workflow_mode}
+- 作业结果：{result_target}
+- 转录稿：{transcript_path}
+- 报告：{report_path}
+
+1. 运行 {summary_command} prepare "{result_target}"，再运行 status。
+2. 将 next_tasks 派发给独立会话，仅传任务路径。{citation}
+3. 状态为 ready_to_assemble 时运行 {summary_command} assemble "{result_target}"。
+4. 执行最终核验。{verification_step}
+"""
+    return f"""请按 SKILL.md 和小上下文工作流继续完成播客总结（summary_workflow_version=1）。
 
 输入文件：
 - 转录稿：{transcript_path}
@@ -3789,6 +4047,7 @@ def build_agent_instruction(
 - WebVTT 字幕：{vtt_path}
 - 元数据：{metadata_path}
 - 报告工作流：{workflow_path}
+- 小上下文调度工作流（主会话先读）：{low_context_path}
 - 知识与证据工作流：{knowledge_workflow_path}
 - 结构化知识：{knowledge_path}
 - 我的笔记（只读，不得覆盖）：{personal_notes_path}
@@ -3808,18 +4067,30 @@ def build_agent_instruction(
 - 嘉宾/说话人候选：{guests_text}
 
 执行要求：
-1. 读取转录稿和元数据。
-2. 若转录稿超过 30000 字，先运行分块辅助工具：
-   {chunk_command}
-3. 长转录稿逐块独立提取证据、实体、引述和时间戳；合并去重后只做一次正式整合，禁止每块重写整篇总结。
-4. 引述必须与转录稿一致，并尽量附时间戳。没有说话人证据时写“说话人未确认”，禁止猜测姓名。
-5. 按“报告工作流”文件生成报告；保留 Show Notes，并在「转录稿」章节介绍独立转录文件及其链接，禁止把完整转录正文复制进总结稿。
-6. 按“知识与证据工作流”把 `{knowledge_path}` 从草稿更新为 `complete`；每条关键洞察必须有可在 transcript/segments 中核验的引述或明确标注的转述。不得修改或覆盖 `{personal_notes_path}`。
+1. 主会话仅调度：只读本指令、小上下文工作流和紧凑状态；不得读取完整转录稿、全部 segments 或汇总所有证据到主会话。以下源文件路径只供脚本或独立工作会话使用。
+   `内容摘要`、`内容大纲`、`核心观点`、`详细总结`、`关键洞察与证据`、`关键引述`、`背景与术语`、`实用资源`、`延伸思考与局限`只能使用转录稿与 segments 作为内容来源。Show Notes 只在其独立归档章节中保留，禁止用 Show Notes 的简介、时间轴、资源或链接代替转录证据。
+2. 所有长度均先准备磁盘任务，再查询状态：
+   {summary_command} prepare "{result_target}"
+   {summary_command} status "{result_target}"
+   prepare 可用 --model 指定当前模型的 tokenizer；它不会启动推理或切换模型。
+3. 对 next_tasks 中每个任务先执行 start，再由宿主 sessions_spawn 或等价独立会话机制启动，最多并发 2 个，使用当前模型，不继承主会话全文：
+   {summary_command} start "{result_target}" --task TASK_ID
+   只传任务 instruction 路径；工作会话读取 task.md 和限定输入、写入产物，只回传路径和简短状态。脚本不调用模型 API。无独立会话能力则停在 awaiting_report 并说明阻塞，禁止退回主会话全文总结。
+   工作会话失败或中断时，先确认它已停止，再执行：
+   {summary_command} fail "{result_target}" --task TASK_ID --reason "失败原因"
+   每次完成后执行 status 校验产物并推进 extract/reduce/write；失败只修复对应任务或章节，每任务最多 3 次 start，blocked 时停止并说明问题。上游产物变化时 status 自动移除失效下游任务，仅在上游完整后重新生成；无需 restart，禁止无限重试或逐块重写整篇报告。
+4. 引述必须与转录稿一致；关键引述区至少三条，每行严格为 `- [HH:MM:SS]：原文`，不插入说明或子标题。其他正文区使用明确标注的转述。没有说话人证据时写“说话人未确认”，禁止猜测姓名。缺少时间戳时核心会阻塞：保留官方原文，先获取可靠时间对齐，禁止编造时间戳。单个不可分段落超预算时按错误提示处理，不得静默截断。
+5. 独立 write 会话按报告和知识工作流生成 body.md、knowledge.draft.json、coverage.json、output.json；内容摘要提供速读概览，但不得压缩或省略其余详细正文区。只按需回读特定原始分块，不能载入全文。标题、日期、基本信息、Show Notes 和转录链接由装配脚本生成。
+6. status 返回 ready_to_assemble 后执行：
+   {summary_command} assemble "{result_target}"
+   装配会写入 `{report_path}` 和 `{knowledge_path}`；每条关键洞察必须有可核验的引述或明确标注的转述。不得修改或覆盖 `{personal_notes_path}`。不得直接修改装配后的报告绕过状态校验；需要修改时修复工作会话产物再重新装配。
 7. 仅对 60 分钟以上、高风险主题或用户明确要求的深度版执行独立质检。
 8. 提交前确认：
-   - [ ] 包含「📋 基本信息」表格，所有字段已填写
+   - [ ] 包含「基本信息」表格，所有字段已填写
    - [ ] 标题后写有「转录总结日期：YYYY-MM-DD」，使用完成总结的本地日期而非节目发布日期
    - [ ] 核心观点包含具体证据、案例、数字或机制
+   - [ ] 九个总结正文区均仅来自 Transcript/segments；Show Notes 独有内容未进入正文
+   - [ ] 内容摘要、内容大纲、核心观点、详细总结、关键洞察与证据、关键引述、背景与术语、实用资源、延伸思考与局限分别达到按时长计算的覆盖门槛
    - [ ] 引述已核对原文，且未猜测说话人
    - [ ] 包含背景与术语、实用资源、延伸思考与局限
    - [ ] 正文字数 ≥ {target_words} 字（不含 Show Notes）
@@ -3829,7 +4100,7 @@ def build_agent_instruction(
    - [ ] 我的笔记.md 未被覆盖
    - [ ] 包含独立转录稿、segments、SRT、WebVTT 的相对链接，且未嵌入完整转录正文
 
-   写入最终目标文件：
+   由 assemble 写入最终目标文件（assembled 不等于 completed）：
    {report_path}
 {verification_step}
 """
@@ -4031,7 +4302,11 @@ def write_metadata(
             "source_kind": transcription.get("source_kind"),
             "source_url": transcription.get("source_url"),
             "source_path": transcription.get("source_path"),
+            "timestamp_aligned": transcription.get("timestamp_aligned"),
+            "quality": transcription.get("quality"),
             "language": transcription.get("language"),
+            "asr_provider": transcription.get("asr_provider"),
+            "asr_diagnostics": transcription.get("asr_diagnostics"),
             "initial_prompt": transcription.get("initial_prompt"),
             "transcript_path": str(transcript_path),
             "segments_path": str(segments_path),
@@ -4048,6 +4323,14 @@ def write_metadata(
         path,
         json.dumps(metadata, ensure_ascii=False, indent=2) + "\n",
     )
+
+
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def atomic_write_text(path: Path, content: str) -> None:
@@ -4107,13 +4390,41 @@ def human_index_status(transcript_path: Path, report_path: Path, mode: str) -> s
     return "资料不完整"
 
 
-def rebuild_human_index(output_dir: Path) -> Path:
-    """Build the single human-facing catalog from per-episode metadata packages."""
+def rebuild_human_index(output_dir: Path, *, changed_episode: str | None = None) -> Path:
+    """Refresh the human-facing catalog from the current episode records."""
     output_dir = output_dir.expanduser()
-    package_root = output_dir / "资料"
+    with knowledge_index_lock(output_dir):
+        return _update_human_index(output_dir, changed_episode)
+
+
+def _update_human_index(output_dir: Path, changed_episode: str | None) -> Path:
+    cache_path = output_dir / "资料" / ".human-index-rows.json"
+    rows_by_episode: dict[str, dict[str, str]] = {}
+    if changed_episode:
+        try:
+            cached = read_json_object(cache_path)
+            required_keys = {"sort_group", "sort_time", "report_date", "transcript_date", "show", "title",
+                             "status", "url", "transcript", "report", "metadata", "knowledge", "personal_notes"}
+            if any(not isinstance(row, dict) or not required_keys <= row.keys() for row in cached.values()):
+                raise ValueError("Human index row cache is invalid")
+            rows_by_episode = cached
+            rows_by_episode.pop(changed_episode, None)
+        except (OSError, ValueError):
+            changed_episode = None
     completion_times = report_completion_times(output_dir)
-    rows: list[dict[str, str]] = []
-    for metadata_path in package_root.glob("*/metadata.json") if package_root.is_dir() else []:
+    report_states: dict[str, tuple[float, str]] = {}
+    for result_path in (output_dir / ".jobs").glob("*/result.json"):
+        try:
+            tracked = read_json_object(result_path)
+            if tracked.get("mode") != "transcribe" or not tracked.get("report_path"):
+                continue
+            key = str(Path(tracked["report_path"]).expanduser().resolve())
+            stamp = result_path.stat().st_mtime
+            if stamp >= report_states.get(key, (0, ""))[0]:
+                report_states[key] = (stamp, str(tracked.get("job_status", "")))
+        except (OSError, ValueError, TypeError):
+            continue
+    for package_name, (metadata_path, revision) in indexed_episodes(output_dir, changed_episode).items():
         try:
             payload = read_json_object(metadata_path)
         except (OSError, json.JSONDecodeError, ValueError):
@@ -4121,11 +4432,16 @@ def rebuild_human_index(output_dir: Path) -> Path:
         episode = payload.get("episode") or {}
         if not isinstance(episode, dict):
             continue
-        package_name = metadata_path.parent.name
-        transcript_path = output_dir / "转录稿" / f"{package_name}_转录稿.txt"
-        report_path = output_dir / "总结稿" / f"{package_name}_详细总结.md"
-        knowledge_path = metadata_path.parent / "knowledge.json"
-        personal_notes_path = metadata_path.parent / PERSONAL_NOTES_FILENAME
+        if revision:
+            transcript_path = Path(revision["transcript_path"])
+            report_path = Path(revision["report_path"])
+            knowledge_path = Path(revision["knowledge_path"])
+            personal_notes_path = Path(revision["personal_notes_path"])
+        else:
+            transcript_path = output_dir / "转录稿" / f"{package_name}_转录稿.txt"
+            report_path = output_dir / "总结稿" / f"{package_name}_详细总结.md"
+            knowledge_path = metadata_path.parent / "knowledge.json"
+            personal_notes_path = metadata_path.parent / PERSONAL_NOTES_FILENAME
         mode = str(payload.get("mode") or "transcribe")
         transcription = payload.get("transcription") or {}
         transcript_time = parse_index_timestamp(
@@ -4136,33 +4452,32 @@ def rebuild_human_index(output_dir: Path) -> Path:
         report_time = completion_times.get(str(report_path.resolve()), 0.0)
         if report_time <= 0 and report_path.is_file():
             report_time = report_path.stat().st_mtime
-        rows.append(
-            {
-                "sort_group": "1" if report_time > 0 else "0",
-                "sort_time": str(report_time or transcript_time or metadata_path.stat().st_mtime),
-                "report_date": format_index_timestamp(report_time),
-                "transcript_date": format_index_timestamp(transcript_time),
-                "show": escape_markdown_table_cell(episode.get("show_title") or "未知节目"),
-                "title": escape_markdown_table_cell(episode.get("title") or package_name),
-                "status": human_index_status(transcript_path, report_path, mode),
-                "url": str(episode.get("url") or "").strip(),
-                "transcript": relative_output_path(transcript_path, output_dir)
-                if transcript_path.is_file()
-                else "",
-                "report": relative_output_path(report_path, output_dir)
-                if report_path.is_file()
-                else "",
-                "metadata": relative_output_path(metadata_path, output_dir),
-                "knowledge": relative_output_path(knowledge_path, output_dir)
-                if knowledge_path.is_file()
-                else "",
-                "personal_notes": relative_output_path(personal_notes_path, output_dir)
-                if personal_notes_path.is_file()
-                else "",
-            }
-        )
-
-    rows.sort(
+        rows_by_episode[package_name] = {
+            "sort_group": "1" if report_time > 0 else "0",
+            "sort_time": str(report_time or transcript_time or metadata_path.stat().st_mtime),
+            "report_date": format_index_timestamp(report_time),
+            "transcript_date": format_index_timestamp(transcript_time),
+            "show": escape_markdown_table_cell(episode.get("show_title") or "未知节目"),
+            "title": escape_markdown_table_cell(episode.get("title") or package_name),
+            "status": ("待总结" if report_states.get(str(report_path.resolve()), (0, ""))[1] in {"awaiting_report", "failed"}
+                       else human_index_status(transcript_path, report_path, mode)),
+            "url": str(episode.get("url") or "").strip(),
+            "transcript": relative_output_path(transcript_path, output_dir)
+            if transcript_path.is_file()
+            else "",
+            "report": relative_output_path(report_path, output_dir)
+            if report_path.is_file()
+            else "",
+            "metadata": relative_output_path(metadata_path, output_dir),
+            "knowledge": relative_output_path(knowledge_path, output_dir)
+            if knowledge_path.is_file()
+            else "",
+            "personal_notes": relative_output_path(personal_notes_path, output_dir)
+            if personal_notes_path.is_file()
+            else "",
+        }
+    rows = sorted(
+        rows_by_episode.values(),
         key=lambda row: (
             int(row["sort_group"]),
             float(row["sort_time"]),
@@ -4204,6 +4519,7 @@ def rebuild_human_index(output_dir: Path) -> Path:
     if not rows:
         lines.append("| - | - | - | 暂无资料 | - | - |")
 
+    atomic_write_text(cache_path, json.dumps(rows_by_episode, ensure_ascii=False) + "\n")
     index_path = output_dir / HUMAN_INDEX_FILENAME
     atomic_write_text(index_path, "\n".join(lines) + "\n")
     return index_path
@@ -4276,8 +4592,11 @@ class JobTracker:
             "options": {
                 "engine": getattr(args, "engine", None),
                 "model": getattr(args, "model", None),
-                "keep_audio": bool(getattr(args, "keep_audio", False)),
+                "keep_audio": keep_audio_enabled(args),
                 "force_transcribe": bool(getattr(args, "force_transcribe", False)),
+                "force_asr": bool(getattr(args, "force_asr", False)),
+                "refresh": bool(getattr(args, "refresh", False)),
+                "workflow_mode": getattr(args, "workflow_mode", None),
                 "shownotes_assets": getattr(args, "shownotes_assets", None),
                 "link_snapshot": getattr(args, "link_snapshot", None),
                 "sync_backend": getattr(args, "sync_backend", None),
@@ -4314,6 +4633,23 @@ class JobTracker:
             job_path = jobs_dir / job_id / "job.json"
         state = read_json_object(job_path)
         tracker = cls(job_path.parent, state, resumed=True)
+        options = state.get("options") or {}
+        if state.get("status") in {"awaiting_report", "completed"} and (options.get("force_asr") or options.get("refresh") or options.get("workflow_mode")):
+            try:
+                result = read_json_object(tracker.result_path)
+                if result.get("revision_of"):
+                    completed = state["status"] == "completed"
+                    verification = verify_result_artifacts(result, require_report=completed)
+                    if verification["ok"]:
+                        return tracker
+                    if completed:
+                        tracker.mark_report_pending("; ".join(verification["errors"]))
+                        rebuild_knowledge_index(output_dir)
+                        rebuild_human_index(output_dir)
+                        if verify_result_artifacts(result)["ok"]:
+                            return tracker
+            except (OSError, ValueError):
+                warn("无法复用本次作业的结果，将恢复转录阶段")
         tracker.state["status"] = "running"
         tracker.state["error"] = None
         tracker.state["resumed_at"] = iso_timestamp()
@@ -4418,12 +4754,14 @@ class JobTracker:
         self.persist()
 
     def mark_report_complete(self) -> None:
+        if self.state.get("status") == "completed" and self.state.get("report_status") == "verified":
+            return
         self.state["status"] = "completed"
         self.state["current_phase"] = "completed"
         self.state["progress"] = 100
         self.state["report_status"] = "verified"
         self.state["error"] = None
-        self.state["completed_at"] = iso_timestamp()
+        self.state["completed_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         if self.result_path.is_file():
             result = read_json_object(self.result_path)
             result["job_status"] = "completed"
@@ -4432,6 +4770,17 @@ class JobTracker:
                 self.result_path,
                 json.dumps(result, ensure_ascii=False, indent=2) + "\n",
             )
+        self.persist()
+
+    def mark_report_pending(self, reason: str) -> None:
+        self.state.update(status="awaiting_report", current_phase="awaiting_report",
+                          progress=JOB_PHASE_PROGRESS["awaiting_report"], report_status="pending", error=reason)
+        self.state.pop("completed_at", None)
+        if self.result_path.is_file():
+            result = read_json_object(self.result_path)
+            result["job_status"] = "awaiting_report"
+            result.pop("report_verified_at", None)
+            atomic_write_text(self.result_path, json.dumps(result, ensure_ascii=False, indent=2) + "\n")
         self.persist()
 
 
@@ -4470,6 +4819,109 @@ def resolve_verify_target(output_dir: Path, target: str) -> tuple[Path, Path | N
     return job_dir / "result.json", job_dir / "job.json"
 
 
+def parse_report_sections(report: str) -> dict[str, str]:
+    matches = list(re.finditer(r"(?m)^##\s+(.+?)\s*$", report))
+    sections: dict[str, str] = {}
+    for index, match in enumerate(matches):
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(report)
+        sections[match.group(1).strip()] = report[match.end():end].strip()
+    return sections
+
+
+def visible_report_chars(value: str) -> int:
+    value = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", value)
+    value = re.sub(r"\[[^\]]*\]\([^)]*\)", "", value)
+    value = re.sub(r"[`#>*_|~-]", "", value)
+    return len(re.sub(r"\s+", "", value))
+
+
+def normalized_source_text(value: str) -> str:
+    return re.sub(r"\s+", "", value or "")
+
+
+def verify_report_synthesis(
+    report: str,
+    *,
+    transcript: str,
+    shownotes: str,
+    duration_minutes: float,
+    workflow_mode: str | None = None,
+    evidence_mode: str | None = None,
+) -> tuple[list[str], list[str]]:
+    errors: list[str] = []
+    warnings: list[str] = []
+    sections = parse_report_sections(report)
+    minimums = report_section_minimums(duration_minutes, workflow_mode)
+
+    for name in REPORT_SYNTHESIS_SECTIONS:
+        body = sections.get(name)
+        if body is None:
+            errors.append(f"report is missing section: {name}")
+            continue
+        chars = visible_report_chars(body)
+        minimum = minimums[name]
+        if chars < minimum:
+            errors.append(f"report section is too short: {name}: {chars} < {minimum}")
+
+    summary_chars = sum(
+        visible_report_chars(sections.get(name, ""))
+        for name in REPORT_SYNTHESIS_SECTIONS
+    )
+    summary_minimum = sum(minimums.values()) if workflow_mode == "standard" else target_summary_words(duration_minutes)
+    if summary_chars < summary_minimum:
+        errors.append(
+            f"report synthesis body is too short: {summary_chars} < {summary_minimum}"
+        )
+
+    transcript_normalized = normalized_source_text(transcript)
+    synthesis_normalized = normalized_source_text(
+        "\n".join(sections.get(name, "") for name in REPORT_SYNTHESIS_SECTIONS)
+    )
+    leaked_lines: list[str] = []
+    for raw_line in shownotes.splitlines():
+        line = raw_line.strip()
+        normalized = normalized_source_text(line)
+        if len(normalized) < 45:
+            continue
+        if normalized in synthesis_normalized and normalized not in transcript_normalized:
+            leaked_lines.append(line[:120])
+    if leaked_lines:
+        errors.append(
+            "report synthesis contains Show Notes-only text: "
+            + " | ".join(leaked_lines[:3])
+        )
+
+    if evidence_mode == "paragraph":
+        return errors, warnings
+    quote_section = sections.get("关键引述", "")
+    timestamped = 0
+    matched = 0
+    for line in quote_section.splitlines():
+        if not re.search(r"\d{2}:\d{2}(?::\d{2})?", line):
+            continue
+        timestamped += 1
+        quote_match = re.search(r"(?:\)|）|\])\s*[：:]\s*(.+?)\s*$", line)
+        if not quote_match:
+            quote_match = re.search(r"\*\*\s*[：:]?\s*(.+?)\s*$", line)
+        if not quote_match:
+            continue
+        quote = quote_match.group(1).strip().strip('“”\"\'`*_ ')
+        quote = quote.replace("……", "").strip()
+        if len(normalized_source_text(quote)) >= 8 and normalized_source_text(quote) in transcript_normalized:
+            matched += 1
+    minimum_quotes = 1 if workflow_mode == "standard" else 3
+    if timestamped < minimum_quotes:
+        errors.append(f"report has too few timestamped quotations: {timestamped} < {minimum_quotes}")
+    if matched < minimum_quotes:
+        errors.append(f"report has too few transcript-matched quotations: {matched} < {minimum_quotes}")
+
+    transcript_section = sections.get("转录稿", "")
+    if "<details>" in transcript_section or "<summary>" in transcript_section:
+        errors.append("report embeds the full transcript; keep only standalone artifact links")
+
+    return errors, warnings
+
+
 def verify_result_artifacts(
     result: dict[str, Any],
     *,
@@ -4506,6 +4958,10 @@ def verify_result_artifacts(
                     errors.append(f"segments JSON is not an array: {segments_path}")
             except (OSError, json.JSONDecodeError) as exc:
                 errors.append(f"segments JSON is invalid: {segments_path}: {exc}")
+        source_hashes = result.get("source_hashes") or {}
+        for key, path in (("transcript", transcript_path), ("segments", segments_path)):
+            if path and key in source_hashes and file_sha256(path) != source_hashes[key]:
+                errors.append(f"evidence file changed: {key}: {path}")
         if vtt_path and not vtt_path.read_text(encoding="utf-8").startswith("WEBVTT"):
             errors.append(f"WebVTT header is missing: {vtt_path}")
 
@@ -4536,6 +4992,7 @@ def verify_result_artifacts(
             warnings.extend(knowledge_verification.get("warnings") or [])
 
     archive = result.get("shownotes_archive") or {}
+    shownotes_markdown = ""
     shownotes_online_urls: list[str] = []
     if archive:
         markdown_path = check_file("shownotes_markdown", archive.get("markdown_path"))
@@ -4580,6 +5037,7 @@ def verify_result_artifacts(
                 errors.append(f"Show Notes manifest is invalid: {manifest_path}: {exc}")
         if markdown_path:
             markdown = markdown_path.read_text(encoding="utf-8")
+            shownotes_markdown = markdown
             if shownotes_online_urls and LINK_ARCHIVE_START not in markdown:
                 errors.append("Show Notes is missing the human-readable link archive")
             for online_url in shownotes_online_urls:
@@ -4587,9 +5045,10 @@ def verify_result_artifacts(
                 if online_url not in markdown and escaped_url not in markdown:
                     errors.append(f"Show Notes online link is missing: {online_url}")
             for raw_link in re.findall(r"!\[[^\]]*\]\((?:<)?([^)>]+)(?:>)?\)", markdown):
-                if urlparse(raw_link).scheme in {"http", "https"}:
+                parsed = urlsplit(raw_link)
+                if parsed.scheme or parsed.netloc or not parsed.path:
                     continue
-                image_path = (markdown_path.parent / raw_link).resolve()
+                image_path = (markdown_path.parent / unquote(parsed.path)).resolve()
                 if not image_path.is_file():
                     errors.append(f"Show Notes image link is broken: {raw_link}")
 
@@ -4630,13 +5089,61 @@ def verify_result_artifacts(
                     escaped_url = markdown_escape_url(online_url)
                     if online_url not in report and escaped_url not in report:
                         errors.append(f"report is missing Show Notes link: {online_url}")
-            for raw_link in re.findall(r"\[[^\]]+\]\((?:<)?([^)>]+)(?:>)?\)", report):
-                parsed = urlparse(raw_link)
-                if parsed.scheme or raw_link.startswith("#"):
+                transcript_text = (
+                    transcript_path.read_text(encoding="utf-8")
+                    if transcript_path
+                    else ""
+                )
+                episode_payload = metadata_payload.get("episode") or {}
+                duration_minutes = (
+                    float(episode_payload.get("duration_minutes") or 0.0)
+                    if isinstance(episode_payload, dict)
+                    else 0.0
+                )
+                if len(normalized_source_text(transcript_text)) >= 100:
+                    synthesis_errors, synthesis_warnings = verify_report_synthesis(
+                        report,
+                        transcript=transcript_text,
+                        shownotes=shownotes_markdown,
+                        duration_minutes=duration_minutes,
+                        workflow_mode=result.get("workflow_mode"),
+                        evidence_mode=result.get("evidence_mode"),
+                    )
+                    errors.extend(synthesis_errors)
+                    warnings.extend(synthesis_warnings)
+                    for artifact_name, artifact_path in (
+                        ("transcript", result.get("transcript_path")),
+                        ("segments", result.get("segments_path")),
+                        ("srt", result.get("srt_path")),
+                        ("vtt", result.get("vtt_path")),
+                    ):
+                        if result.get("evidence_mode") == "paragraph" and artifact_name in {"srt", "vtt"}:
+                            continue
+                        if artifact_path and Path(str(artifact_path)).name not in report:
+                            errors.append(f"report is missing {artifact_name} artifact link")
+                else:
+                    warnings.append(
+                        "report synthesis quality checks skipped because transcript has fewer than 100 non-whitespace characters"
+                    )
+            for link in re.finditer(r'\[[^\]]*\]\((?:<([^>]+)>|([^\s)]+))(?:\s+"[^"\n]*")?\)', report):
+                raw_link = link.group(1) or link.group(2)
+                parsed = urlsplit(raw_link)
+                if parsed.scheme or parsed.netloc or not parsed.path:
                     continue
-                linked_path = (report_path.parent / raw_link).resolve()
+                linked_path = (report_path.parent / unquote(parsed.path)).resolve()
                 if not linked_path.exists():
                     errors.append(f"report link is broken: {raw_link}")
+
+    # Only opted-in results require the disk-backed evidence chain at final verification.
+    if require_report and mode == "transcribe" and result.get("summary_workflow_version") is not None:
+        if result["summary_workflow_version"] != 1:
+            errors.append("unsupported summary_workflow_version")
+        else:
+            from summary_workflow import validate_workflow
+
+            workflow_verification = validate_workflow(result)
+            checks.append({"name": "summary_workflow", "ok": workflow_verification["ok"]})
+            errors.extend(workflow_verification.get("errors") or [])
 
     return {
         "ok": not errors,
@@ -4658,13 +5165,20 @@ def run_verify(output_dir: Path, target: str, *, require_report: bool) -> int:
             "errors": [f"result.json not found: {result_path}"],
             "status_path": str(job_path.parent / "status.json") if job_path else None,
         }
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        emit_result(payload, print_json=True)
         return 1
     try:
         result = read_json_object(result_path)
+        # An absolute result may belong to a different library than the CLI default.
+        if job_path and job_path.parent.parent.name == ".jobs":
+            output_dir = job_path.parent.parent.parent
+        elif result.get("episode_dir"):
+            package = Path(result["episode_dir"]).expanduser().resolve()
+            if package.parent.name == "资料":
+                output_dir = package.parent.parent
         verification = verify_result_artifacts(result, require_report=require_report)
     except (OSError, json.JSONDecodeError, ValueError) as exc:
-        print(json.dumps({"ok": False, "errors": [str(exc)]}, ensure_ascii=False, indent=2))
+        emit_result({"ok": False, "errors": [str(exc)]}, print_json=True)
         return 1
 
     verification_path = result_path.with_name("verification.json")
@@ -4673,13 +5187,19 @@ def run_verify(output_dir: Path, target: str, *, require_report: bool) -> int:
         json.dumps(verification, ensure_ascii=False, indent=2) + "\n",
     )
     verification["verification_path"] = str(verification_path)
-    if verification["ok"] and verification["report_present"] and job_path and job_path.is_file():
+    revoked_completion = False
+    if require_report and verification["ok"] and verification["report_present"] and job_path and job_path.is_file():
         tracker = JobTracker(job_path.parent, read_json_object(job_path), resumed=True)
         tracker.mark_report_complete()
-    if verification["ok"]:
-        verification["knowledge_index"] = rebuild_knowledge_index(output_dir)
-        verification["index_path"] = str(rebuild_human_index(output_dir))
-    print(json.dumps(verification, ensure_ascii=False, indent=2))
+    elif require_report and not verification["ok"] and job_path and job_path.is_file():
+        tracker = JobTracker(job_path.parent, read_json_object(job_path), resumed=True)
+        if tracker.state.get("status") == "completed":
+            tracker.mark_report_pending("; ".join(verification["errors"]))
+            revoked_completion = True
+    if verification["ok"] or revoked_completion:
+        verification["knowledge_index"] = rebuild_knowledge_index(output_dir, changed_episode=result.get("revision_of"))
+        verification["index_path"] = str(rebuild_human_index(output_dir, changed_episode=result.get("revision_of")))
+    emit_result(verification, print_json=True)
     return 0 if verification["ok"] else 1
 
 
@@ -4734,11 +5254,14 @@ def parse_cli_args() -> argparse.Namespace:
         action="store_true",
         help="忽略已有转录产物，重新下载和转录",
     )
+    parser.add_argument("--workflow-mode", choices=("standard", "deep"), help=argparse.SUPPRESS)
+    parser.add_argument("--force-asr", action="store_true", help="跳过官方稿和旧转录，重新识别同集音频")
+    parser.add_argument("--refresh", action="store_true", help="重新查找官方转录来源，可复用匹配的 ASR 缓存")
     parser.add_argument("--output-dir", help="覆盖输出目录")
     parser.add_argument("--export-dir", help="覆盖知识库导出目录")
     parser.add_argument(
         "--engine",
-        choices=("sensevoice", "whisper", "stitch"),
+        choices=("sensevoice", "whisper", "stitch", "mlx"),
         help="覆盖 ASR_ENGINE",
     )
     parser.add_argument("--model", help="覆盖 WHISPER_MODEL")
@@ -4812,6 +5335,8 @@ def parse_cli_args() -> argparse.Namespace:
         parser.error("--rebuild-index 不能与播客输入、--resume 或 --verify 同时使用")
     if standalone_mode and (args.input or args.resume or args.verify):
         parser.error("索引、订阅和导出命令不能与播客输入、--resume 或 --verify 同时使用")
+    if (args.force_asr or args.refresh) and (args.resume or args.verify or args.resolve_only or args.archive_only or standalone_mode):
+        parser.error("--force-asr 和 --refresh 用于新建转录作业；恢复作业时使用原选项")
     if args.require_report and not args.verify:
         parser.error("--require-report 只能与 --verify 同时使用")
     return args
@@ -4938,7 +5463,7 @@ def load_cached_transcription(
     if not transcript:
         return None
     quality_issue = transcription_quality_issue(
-        {"text": transcript, "segments": segments},
+        {"text": transcript, "segments": segments if transcript_has_valid_timestamps(segments) else []},
         float(cached_episode.get("duration_minutes") or 0.0),
     )
     if quality_issue:
@@ -4955,6 +5480,8 @@ def load_cached_transcription(
             "source_kind": transcription_metadata.get("source_kind"),
             "source_url": transcription_metadata.get("source_url"),
             "source_path": transcription_metadata.get("source_path"),
+            **{key: transcription_metadata[key] for key in ("quality", "timestamp_aligned", "asr_provider", "asr_diagnostics")
+               if transcription_metadata.get(key) is not None},
             "initial_prompt": transcription_metadata.get("initial_prompt") or "",
             "diarization": transcription_metadata.get("diarization"),
         },
@@ -5019,6 +5546,13 @@ def main() -> None:
     if getattr(args, "resume", None):
         tracker = JobTracker.resume(output_dir, str(args.resume))
         options = tracker.state.get("options") or {}
+        if (options.get("force_asr") or options.get("refresh") or options.get("workflow_mode")) and tracker.state.get("status") in {"awaiting_report", "completed"}:
+            log(f"复用本次作业已写入的结果: {tracker.result_path}")
+            emit_result(read_json_object(tracker.result_path))
+            return
+        for name in ("force_asr", "refresh"):
+            setattr(args, name, bool(options.get(name)))
+        args.workflow_mode = options.get("workflow_mode")
         if getattr(args, "engine", None) is None:
             args.engine = options.get("engine")
         if getattr(args, "model", None) is None:
@@ -5052,15 +5586,24 @@ def main() -> None:
     asr_engine = (
         getattr(args, "engine", None) or os.environ.get("ASR_ENGINE", "sensevoice")
     ).lower().strip()
-    if asr_engine not in ("sensevoice", "whisper", "stitch"):
+    if asr_engine not in ("sensevoice", "whisper", "stitch", "mlx"):
         warn(f"ASR_ENGINE 值 '{asr_engine}' 无效，将使用默认值 'sensevoice'")
         asr_engine = "sensevoice"
     model = getattr(args, "model", None) or os.environ.get("WHISPER_MODEL", DEFAULT_MODEL)
-    keep_audio = bool(getattr(args, "keep_audio", False)) or os.environ.get("KEEP_AUDIO", "0") == "1"
+    keep_audio = keep_audio_enabled(args)
     force_transcribe = (
         bool(getattr(args, "force_transcribe", False))
         or os.environ.get("FORCE_TRANSCRIBE", "0") == "1"
     )
+    force_asr = bool(getattr(args, "force_asr", False))
+    refresh = bool(getattr(args, "refresh", False)) and not force_asr
+    transcript_policy = "force_asr" if force_asr else "refresh" if refresh else "default"
+    workflow_mode = getattr(args, "workflow_mode", None)
+    if workflow_mode == "standard":
+        args.shownotes_assets = "online"
+        args.link_snapshot = "none"
+    elif workflow_mode == "deep" and not args.shownotes_assets:
+        args.shownotes_assets = "hybrid"
     if getattr(args, "shownotes_assets", None):
         os.environ["SHOWNOTES_ASSETS"] = args.shownotes_assets
     if getattr(args, "link_snapshot", None):
@@ -5089,6 +5632,8 @@ def main() -> None:
     if not info:
         error("无法解析播客输入；请换用单集链接、RSS 链接，或补充节目名 + 单集标题关键词")
         sys.exit(1)
+    if workflow_mode:
+        info["transcript_discovery"] = workflow_mode
     if tracker and not isinstance(episode_checkpoint, dict):
         tracker.checkpoint("episode", info)
 
@@ -5102,16 +5647,17 @@ def main() -> None:
         return
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    transcript_dir = output_dir / "转录稿"
-    summary_dir = output_dir / "总结稿"
-    audio_dir = output_dir / "音频"
+    artifact_root = tracker.job_dir / "revision" if tracker and (force_asr or refresh or workflow_mode) else output_dir
+    transcript_dir = artifact_root / "转录稿"
+    summary_dir = artifact_root / "总结稿"
+    audio_dir = artifact_root / "音频"
 
     transcript_dir.mkdir(parents=True, exist_ok=True)
     summary_dir.mkdir(parents=True, exist_ok=True)
 
     combined_name = build_combined_name(info)
 
-    episode_dir = output_dir / "资料" / combined_name
+    episode_dir = artifact_root / "资料" / combined_name
     transcript_data_dir = episode_dir / "转录数据"
     episode_dir.mkdir(parents=True, exist_ok=True)
     transcript_data_dir.mkdir(parents=True, exist_ok=True)
@@ -5136,15 +5682,15 @@ def main() -> None:
         shownotes_archive = dict(archive_checkpoint)
         log("复用作业检查点中的 Show Notes 归档")
     else:
-        shownotes_archive = archive_show_notes(info, output_dir, combined_name)
+        shownotes_archive = archive_show_notes(info, artifact_root, combined_name)
     if shownotes_archive:
         info["shownotes_archive"] = shownotes_archive
         log(f"   Show Notes: {shownotes_archive['markdown_path']}")
         log(
             f"   Show Notes 图片: {shownotes_archive['image_count']}，链接: {shownotes_archive['link_count']}，模式: {shownotes_archive['mode']}"
         )
-        sync_result = shownotes_archive.get("sync") or sync_shownotes_if_configured(
-            shownotes_archive
+        sync_result = None if workflow_mode == "standard" else (
+            shownotes_archive.get("sync") or sync_shownotes_if_configured(shownotes_archive)
         )
         if sync_result:
             shownotes_archive["sync"] = sync_result
@@ -5160,7 +5706,9 @@ def main() -> None:
         if tracker
         else None
     )
-    if (
+    if workflow_mode == "standard":
+        chapters_archive = None
+    elif (
         isinstance(chapter_checkpoint, dict)
         and chapter_checkpoint.get("ok")
         and chapter_checkpoint.get("path")
@@ -5217,30 +5765,104 @@ def main() -> None:
         ext = ".m4a"
 
     audio_path = audio_dir / f"{combined_name}{ext}"
-    wav_path = audio_dir / f"{combined_name}.wav"
+    wav_suffix = "_16k.wav" if ext.lower() == ".wav" else ".wav"
+    wav_path = audio_dir / f"{combined_name}{wav_suffix}"
     used_cached_transcript = False
     audio_created_this_run = False
+    audio_download_calls = 0
+    asr_calls = 0
+
+    def acquire_audio(url: str) -> bool:
+        nonlocal audio_download_calls
+        audio_download_calls += 1
+        return download_audio(url, audio_path)
 
     try:
         if tracker:
             tracker.phase("acquiring_transcript")
         cache_segments_path = segments_path if segments_path.exists() else legacy_segments_path
         cache_metadata_path = metadata_path if metadata_path.exists() else legacy_metadata_path
-        cached = None if force_transcribe else load_cached_transcription(
-            transcript_path, cache_segments_path, cache_metadata_path, info
+        cache_transcript_path = transcript_path
+        if artifact_root != output_dir:
+            cache_transcript_path = output_dir / "转录稿" / transcript_path.name
+            canonical_episode = output_dir / "资料" / combined_name
+            cache_segments_path = canonical_episode / "转录数据" / "segments.json"
+            cache_metadata_path = canonical_episode / "metadata.json"
+            if not cache_segments_path.exists():
+                cache_segments_path = output_dir / "转录稿" / legacy_segments_path.name
+            if not cache_metadata_path.exists():
+                cache_metadata_path = legacy_metadata_path
+            if workflow_mode and not force_asr and not force_transcribe:
+                selected = indexed_episodes(output_dir, combined_name).get(combined_name)
+                revision = selected[1] if selected else {}
+                if revision and (workflow_mode == "standard" or revision.get("timestamp_aligned")):
+                    cache_transcript_path = Path(revision["transcript_path"])
+                    cache_segments_path = Path(revision["segments_path"])
+                    cache_metadata_path = Path(revision["metadata_path"])
+        cached = None if force_transcribe or force_asr else load_cached_transcription(
+            cache_transcript_path, cache_segments_path, cache_metadata_path, info
         )
-        cached_model = str(cached[0].get("model") or "") if cached else ""
+        cached_transcription = cached[0] if cached else {}
+        cached_official = (
+            cached_transcription.get("source") == "publisher_transcript"
+            or str(cached_transcription.get("model") or "").startswith("publisher-transcript:")
+        )
+        cached_publisher = (
+            cached_official and cached_transcription.get("source_kind") in {None, "", "publisher"}
+            and (workflow_mode == "standard" or transcript_has_valid_timestamps(cached_transcription.get("segments") or []))
+        )
+        if workflow_mode and cached_official:
+            cached_segments = cached_transcription.get("segments") or []
+            quality = score_transcript(
+                cached_transcription["text"],
+                cached_segments if transcript_has_valid_timestamps(cached_segments) else [],
+                float(info.get("duration_minutes") or 0),
+                cached_transcription.get("source_kind") or "publisher",
+                expected_language=info.get("language"),
+            )
+            if quality["accepted"]:
+                cached_transcription["quality"] = quality
+            else:
+                warn("已有发布方稿未通过当前质量检查，将重新查找来源")
+                cached = None
+                cached_publisher = False
+        if (refresh and cached_official) or (
+            cached and workflow_mode != "standard" and info.get("audio_url") and not transcript_has_valid_timestamps(cached_transcription.get("segments") or [])
+        ):
+            cached = None
+
         publisher_transcription = None
-        if os.environ.get("PREFER_PUBLISHER_TRANSCRIPT", "1") != "0" and not cached_model.startswith(
-            "publisher-transcript:"
+        if not force_asr and (refresh or not cached_publisher) and (
+            refresh or os.environ.get("PREFER_PUBLISHER_TRANSCRIPT", "1") != "0"
         ):
             publisher_transcription = load_publisher_transcript(
                 info,
                 transcript_data_dir,
                 combined_name,
             )
+            if tracker and info.get("transcript_attempts"):
+                tracker.checkpoint("transcript_attempts", info["transcript_attempts"])
+                if info.get("untimed_publisher_transcript"):
+                    tracker.checkpoint("untimed_publisher_transcript", info["untimed_publisher_transcript"])
 
-        if publisher_transcription:
+        force_checkpoint = tracker.job_dir / "accepted-asr.json" if force_asr and tracker else None
+        accepted_asr = None
+        if force_checkpoint and tracker.resumed and force_checkpoint.is_file():
+            try:
+                saved = read_json_object(force_checkpoint)
+                if saved.get("engine") == asr_engine and saved.get("model") == model:
+                    candidate = saved["transcription"]
+                    duration = float(saved["duration_minutes"])
+                    if transcript_has_valid_timestamps(candidate.get("segments") or []) and not transcription_quality_issue(candidate, duration):
+                        accepted_asr = candidate
+                        info["duration_minutes"] = duration
+            except (OSError, KeyError, AttributeError, TypeError, ValueError):
+                warn("本次强制作业的转录检查点不可用，将重新识别音频")
+
+        if accepted_asr:
+            transcription = accepted_asr
+            log("继续使用本次作业已通过质检的 ASR 新稿")
+        elif publisher_transcription:
             transcription = publisher_transcription
             log(
                 "使用官方 Transcript，跳过音频下载与 ASR: "
@@ -5253,12 +5875,14 @@ def main() -> None:
             if (
                 os.environ.get("DIARIZATION", "0") == "1"
                 and not has_speaker_labels
+                and transcription.get("timestamp_aligned") is not False
+                and transcript_has_valid_timestamps(transcription.get("segments") or [])
                 and info.get("audio_url")
             ):
                 log("发布方转录没有说话人标签，仅下载音频执行说话人识别")
                 if tracker:
                     tracker.phase("downloading_audio", "为发布方转录补充说话人标签")
-                if download_audio(str(info["audio_url"]), audio_path):
+                if acquire_audio(str(info["audio_url"])):
                     audio_created_this_run = True
                     diarization_path = audio_path
                     if preprocess_audio(audio_path, wav_path):
@@ -5274,11 +5898,16 @@ def main() -> None:
             has_speaker_labels = any(
                 segment.get("speaker") for segment in transcription.get("segments") or []
             )
-            if os.environ.get("DIARIZATION", "0") == "1" and not has_speaker_labels:
+            if (
+                os.environ.get("DIARIZATION", "0") == "1"
+                and not has_speaker_labels
+                and transcription.get("timestamp_aligned") is not False
+                and transcript_has_valid_timestamps(transcription.get("segments") or [])
+            ):
                 log("复用转录文本，仅下载音频执行说话人识别")
                 if tracker:
                     tracker.phase("downloading_audio", "为缓存转录补充说话人标签")
-                if info.get("audio_url") and download_audio(str(info["audio_url"]), audio_path):
+                if info.get("audio_url") and acquire_audio(str(info["audio_url"])):
                     audio_created_this_run = True
                     diarization_path = audio_path
                     if preprocess_audio(audio_path, wav_path):
@@ -5292,28 +5921,33 @@ def main() -> None:
                     warn("音频下载失败，无法为缓存转录添加说话人标签")
         else:
             if not info.get("audio_url"):
+                if force_asr:
+                    raise ValueError("强制转录需要本集音频，但没有获取到音频地址")
                 error("既没有可用的发布方转录，也未能提取音频地址")
                 print("\n调试信息 - 网页片段:")
                 print((info.get("html_sample") or "N/A")[:500])
                 sys.exit(1)
             if tracker:
                 tracker.phase("downloading_audio")
-            if not download_audio(str(info["audio_url"]), audio_path):
+            if not acquire_audio(str(info["audio_url"])):
+                if force_asr:
+                    raise ValueError("强制转录无法下载本集音频")
                 title = info.get("title")
                 if title and title != "Unknown" and info.get("source") != "itunes_episode_search":
                     log(f"音频下载失败，尝试使用标题搜索替代音频源: {title}")
                     fallback_info = search_episode_info(title)
                     fallback_audio_url = (fallback_info or {}).get("audio_url")
-                    if fallback_audio_url and fallback_audio_url != info["audio_url"]:
-                        log(f"成功找到替代音频地址: {fallback_audio_url}")
+                    if (fallback_audio_url != info["audio_url"]
+                            and same_episode_audio(info, fallback_info)):
+                        log(f"成功找到同一单集的替代音频地址: {fallback_audio_url}")
                         info["audio_url"] = fallback_audio_url
                         audio_path.unlink(missing_ok=True)
-                        if not download_audio(str(info["audio_url"]), audio_path):
+                        if not acquire_audio(str(info["audio_url"])):
                             sys.exit(1)
                     else:
-                        sys.exit(1)
+                        raise ValueError("原音频下载失败，未找到身份可验证的同集备用音频")
                 else:
-                    sys.exit(1)
+                    raise ValueError("原音频下载失败")
             audio_created_this_run = True
 
             if not preprocess_audio(audio_path, wav_path):
@@ -5334,26 +5968,58 @@ def main() -> None:
                 log(f"initial_prompt（备用 Whisper 时使用）: {initial_prompt}")
             if tracker:
                 tracker.phase("transcribing", f"engine={asr_engine}, model={model}")
+            asr_calls += 1
+            mlx_options = {}
+            if asr_engine == "mlx":
+                from moc_podcast.mlx_asr import mlx_hints
+
+                mlx_options["mlx_prompt"] = mlx_hints(
+                    info["title"], info.get("guests") or [], clean_text(info.get("show_notes") or ""),
+                )
             transcription = transcribe_with_fallback(
                 transcribe_path,
                 model,
                 initial_prompt,
                 engine=asr_engine,
                 duration_minutes=float(info.get("duration_minutes") or 0.0),
+                language=info.get("language"),
+                require_timestamps=force_asr or info.get("transcript_discovery") == "deep",
+                **mlx_options,
             )
             if not transcription:
+                if force_asr:
+                    raise ValueError("强制转录失败：ASR 没有产生可用转录")
                 sys.exit(1)
+            if force_asr:
+                issue = transcription_quality_issue(transcription, float(info.get("duration_minutes") or 0.0))
+                if not issue and not transcript_has_valid_timestamps(transcription.get("segments") or []):
+                    issue = "缺少有效的时间戳分段"
+                if issue:
+                    raise ValueError(f"强制转录质检失败：{issue}")
             diarize_if_configured(transcribe_path, transcription)
+            if force_checkpoint:
+                atomic_write_text(force_checkpoint, json.dumps({
+                    "engine": asr_engine,
+                    "model": model,
+                    "duration_minutes": info.get("duration_minutes") or 0.0,
+                    "transcription": transcription,
+                }, ensure_ascii=False) + "\n")
 
         if tracker:
             tracker.phase("writing_outputs")
         transcript = transcription["text"]
+        aligned = transcription.get("timestamp_aligned", transcript_has_valid_timestamps(transcription.get("segments") or []))
+        evidence_mode = "paragraph" if workflow_mode == "standard" and not aligned else "timestamp"
+        if evidence_mode == "paragraph":
+            transcription = {**transcription, "segments": []}
         write_transcript_segments(
             segments_path,
             srt_path,
             vtt_path,
             list(transcription.get("segments") or []),
         )
+        if evidence_mode == "paragraph":
+            atomic_write_text(segments_path, json.dumps(paragraph_segments(transcript), ensure_ascii=False, indent=2) + "\n")
         transcript_document = render_transcript_document(
             info,
             transcription,
@@ -5374,11 +6040,13 @@ def main() -> None:
             vtt_path,
         )
         report_path = summary_dir / f"{combined_name}_详细总结.md"
+        canonical_notes_path = output_dir / "资料" / combined_name / PERSONAL_NOTES_FILENAME
         knowledge_path, personal_notes_path = ensure_episode_knowledge_files(
             episode_dir,
             info,
             transcript_path=transcript_path,
             report_path=report_path,
+            notes_path=canonical_notes_path,
         )
 
         chunk_script = Path(__file__).with_name("chunk_transcript.py")
@@ -5403,13 +6071,30 @@ def main() -> None:
             job_id=tracker.job_id if tracker else None,
             job_status_path=tracker.status_path if tracker else None,
             job_result_path=tracker.result_path if tracker else None,
+            report_path=report_path,
+            workflow_mode=workflow_mode,
+            evidence_mode=evidence_mode,
         )
         atomic_write_text(instruction_path, instruction)
 
         result_payload = {
             "mode": "transcribe",
+            "summary_workflow_version": 1,
             "reused_transcript": used_cached_transcript,
             "transcription_source": transcription.get("source") or "asr",
+            "transcription_source_kind": transcription.get("source_kind"),
+            "transcription_source_url": transcription.get("source_url"),
+            "transcript_policy": transcript_policy,
+            **({"workflow_mode": workflow_mode, "evidence_mode": evidence_mode} if workflow_mode else {}),
+            **({"revision_of": combined_name} if artifact_root != output_dir else {}),
+            "timestamp_aligned": aligned,
+            "transcription_quality": transcription.get("quality"),
+            "asr_provider": transcription.get("asr_provider"),
+            "asr_diagnostics": transcription.get("asr_diagnostics"),
+            "transcript_attempts": info.get("transcript_attempts") or [],
+            "audio_download_calls": audio_download_calls,
+            "audio_path": str(audio_path) if keep_audio and audio_path.is_file() else None,
+            "asr_calls": asr_calls,
             "transcript_path": str(transcript_path),
             "episode_dir": str(episode_dir),
             "segments_path": str(segments_path),
@@ -5428,8 +6113,15 @@ def main() -> None:
                 else None
             ),
         }
-        result_payload["knowledge_index"] = rebuild_knowledge_index(output_dir)
-        result_payload["index_path"] = str(rebuild_human_index(output_dir))
+        if artifact_root != output_dir:
+            result_payload["source_hashes"] = {
+                "transcript": file_sha256(transcript_path),
+                "segments": file_sha256(segments_path),
+            }
+        result_payload["knowledge_index"] = rebuild_knowledge_index(
+            output_dir, changed_episode=combined_name if workflow_mode else None,
+        )
+        result_payload["index_path"] = str(rebuild_human_index(output_dir, changed_episode=combined_name if workflow_mode else None))
         if tracker:
             result_payload = tracker.finish(result_payload, awaiting_report=True)
         emit_result(result_payload)
@@ -5448,7 +6140,7 @@ def main() -> None:
         log(f"   Agent任务指令: {instruction_path}")
         log(f"   转录引擎: {transcription['model']}")
         log(f"   转录字符: {len(transcript)}")
-        print("\n" + instruction)
+        log(f"总结调度指令已写入: {instruction_path}")
     finally:
         if audio_created_this_run:
             if not keep_audio:

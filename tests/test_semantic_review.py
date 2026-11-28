@@ -597,8 +597,11 @@ class SemanticReviewTests(unittest.TestCase):
     def test_corrupt_validated_progress_cannot_be_reused_or_silently_passed(self):
         self.long_fixture()
         self.run_review()
-        path = next((self.path / "semantic-review-progress").glob("*.json"))
-        saved = read(path)
+        progress = sorted((self.path / "semantic-review-progress").glob("*.json"))
+        recorded = [(path, read(path)) for path in progress]
+        populated = [(path, payload) for path, payload in recorded if payload["response"].get("units")]
+        self.assertTrue(populated, "expected at least one cached progress record with reviewed units")
+        path, saved = populated[0]
         saved["response"]["units"][0]["body_quote"] = "corrupted cached snippet"
         write(path, saved)
         with self.assertRaisesRegex(ValueError, "progress is corrupt or stale"):

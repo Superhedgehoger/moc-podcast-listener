@@ -8,6 +8,7 @@ import json
 import os
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 
@@ -31,11 +32,12 @@ class SummaryDateBackfillTests(unittest.TestCase):
             report.write_text("# 播客代听报告\n\n## 基本信息\n", encoding="utf-8")
             original_mtime = 1_700_000_000
             os.utime(report, (original_mtime, original_mtime))
+            verified_at = datetime(2026, 8, 29, 17, 30, tzinfo=timezone.utc)
             result.write_text(
                 json.dumps(
                     {
                         "report_path": str(report),
-                        "report_verified_at": "2026-08-29T17:30:00Z",
+                        "report_verified_at": verified_at.isoformat().replace("+00:00", "Z"),
                     }
                 ),
                 encoding="utf-8",
@@ -48,7 +50,8 @@ class SummaryDateBackfillTests(unittest.TestCase):
             second_plan = BACKFILL.plan_backfill(output)
 
             self.assertEqual(plan[0]["date_source"], "report_verified_at")
-            self.assertIn("> 转录总结日期：2026-08-30", text)
+            expected_date = verified_at.astimezone().date().isoformat()
+            self.assertIn(f"> 转录总结日期：{expected_date}", text)
             self.assertLess(text.index("转录总结日期"), text.index("## 基本信息"))
             self.assertEqual(int(report.stat().st_mtime), original_mtime)
             self.assertTrue((backup / "总结稿" / report.name).is_file())

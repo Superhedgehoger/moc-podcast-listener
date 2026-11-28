@@ -137,7 +137,9 @@ class SummaryJobCompletionTests(unittest.TestCase):
         body = []
         for heading, minimum in payload["section_minimums"].items():
             content = "\u5408\u6210\u6d4b\u8bd5\u5360\u4f4d\u5185\u5bb9\uff0c\u4ec5\u9a8c\u8bc1\u7a0b\u5e8f\u5951\u7ea6\u3002" * (minimum // 10 + 1)
-            if heading == "\u5173\u952e\u5f15\u8ff0":
+            if heading == "\u5173\u952e\u5f15\u8ff0" and payload.get("evidence_mode") == "paragraph":
+                content = f"- [段落 1]：{self.texts[0][:100]}"
+            elif heading == "\u5173\u952e\u5f15\u8ff0":
                 content = "\n".join(
                     f"- [00:00:{index * 2:02d}]: {text[:100]}"
                     for index, text in enumerate(self.texts)
@@ -153,7 +155,8 @@ class SummaryJobCompletionTests(unittest.TestCase):
             "entities": [], "ai_tags": [], "insights": [{
                 "id": "synthetic", "claim": "Synthetic source-backed claim",
                 "evidence": [{"kind": "quote", "quote": self.texts[0][:100],
-                              "start": 0, "end": 2, "confidence": "high",
+                              **({"paragraph": 1} if payload.get("evidence_mode") == "paragraph" else {"start": 0, "end": 2}),
+                              "confidence": "high",
                               "speaker": "unconfirmed"}],
             }],
         })
@@ -195,6 +198,68 @@ class SummaryJobCompletionTests(unittest.TestCase):
         self.assert_pending()
         self.complete_and_assemble()
         self.assert_successfully_completed()
+
+    def test_verified_retranscription_replaces_index_entry_and_can_be_revoked(self):
+        name = "episode"
+        canonical_metadata = self.root / "资料" / name / "metadata.json"
+        canonical_report = self.root / "总结稿" / f"{name}_详细总结.md"
+        canonical_transcript = self.root / "转录稿" / f"{name}_转录稿.txt"
+        save(canonical_metadata, read(self.result["metadata_path"]))
+        save(canonical_report, "原有报告")
+        save(canonical_transcript, "原有转录")
+        revision = self.tracker.job_dir / "revision"
+        revised_package = revision / "资料" / name
+        self.result.update(revision_of=name, transcript_policy="force_asr", episode_dir=str(revised_package))
+        for key in ("transcript_path", "segments_path", "metadata_path", "srt_path",
+                    "vtt_path", "instruction_path", "knowledge_path"):
+            old_path = Path(self.result[key])
+            new_path = revised_package / old_path.name
+            save(new_path, old_path.read_text(encoding="utf-8"))
+            self.result[key] = str(new_path)
+        self.result["report_path"] = str(revision / "总结稿" / "episode.md")
+        self.result["source_hashes"] = {
+            "transcript": self.listener.file_sha256(Path(self.result["transcript_path"])),
+            "segments": self.listener.file_sha256(Path(self.result["segments_path"])),
+        }
+        self.result = self.tracker.finish(self.result, awaiting_report=True)
+
+        def check_index(expected_path):
+            report_link = expected_path.relative_to(self.root).as_posix()
+            index = self.root / self.listener.HUMAN_INDEX_FILENAME
+            self.assertIn(f"[总结稿](<{report_link}>)", index.read_text(encoding="utf-8"))
+            knowledge_index = self.root / "资料" / "knowledge-index.jsonl"
+            records = list(map(json.loads, knowledge_index.read_text(encoding="utf-8").splitlines()))
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0]["paths"]["report"], report_link)
+
+        self.complete_and_assemble()
+        self.assertEqual(self.verify(require_report=False)[0], 0)
+        check_index(canonical_report)
+        self.assert_successfully_completed()
+        check_index(Path(self.result["report_path"]))
+        self.assertEqual(canonical_report.read_text(encoding="utf-8"), "原有报告")
+        save(self.result["transcript_path"], "被替换的证据")
+        self.assertEqual(self.verify()[0], 1)
+        self.assert_pending()
+        check_index(canonical_report)
+
+    def test_standard_paragraph_report_verifies_and_rejects_a_wrong_paragraph(self):
+        from moc_podcast.evidence import paragraph_segments
+
+        self.result.update(workflow_mode="standard", evidence_mode="paragraph", timestamp_aligned=False)
+        save(self.result["segments_path"], paragraph_segments("\n".join(self.texts)))
+        self.result = self.tracker.finish(self.result, awaiting_report=True)
+        self.complete_and_assemble()
+        self.assert_successfully_completed()
+        report = Path(self.result["report_path"]).read_text(encoding="utf-8")
+        self.assertIn("[段落 1]", report)
+        self.assertIn("无已对齐的音频时间轴", report)
+        task = self.state()["tasks"]["write"]
+        body_path = Path(task["output"]).parent / "body.md"
+        body = body_path.read_text(encoding="utf-8")
+        save(body_path, body.replace("[段落 1]", "[段落 2]"))
+        with self.assertRaisesRegex(ValueError, "original numbered paragraph"):
+            workflow.validate_task(task)
 
     def test_later_failed_verification_revokes_completed_state(self):
         self.complete_and_assemble()

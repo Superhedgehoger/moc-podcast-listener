@@ -9,6 +9,7 @@ from pathlib import Path
 
 from knowledge_base import (
     KNOWLEDGE_INDEX_FILENAME,
+    knowledge_index_lock,
     load_knowledge_index,
     rebuild_knowledge_index,
     render_search_markdown,
@@ -29,18 +30,20 @@ def main() -> None:
     args = parser.parse_args()
 
     output_dir = Path(args.output_dir).expanduser()
-    if args.rebuild:
-        rebuild_knowledge_index(output_dir)
     index_path = output_dir / "资料" / KNOWLEDGE_INDEX_FILENAME
-    records = load_knowledge_index(index_path)
-    results = search_knowledge(
-        records,
-        query=args.query,
-        person=args.person,
-        tag=args.tag,
-        since=args.since,
-        limit=args.limit,
-    )
+    if args.rebuild or not index_path.is_file():
+        rebuild_knowledge_index(output_dir, bootstrap=args.rebuild)
+    with knowledge_index_lock(output_dir):
+        records = load_knowledge_index(index_path)
+        results = search_knowledge(
+            records,
+            query=args.query,
+            person=args.person,
+            tag=args.tag,
+            since=args.since,
+            limit=args.limit,
+            output_dir=output_dir,
+        )
     if args.json:
         print(json.dumps(results, ensure_ascii=False, indent=2))
     else:

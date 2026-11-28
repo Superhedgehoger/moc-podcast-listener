@@ -97,7 +97,8 @@ YouTube 和 Bilibili 通过 `yt-dlp` 只选择独立音频流，不下载视频�
 ```bash
 python3 podcast-listener.py --resolve-only "单集链接"
 python3 podcast-listener.py --archive-only "单集链接"
-python3 podcast-listener.py --force-transcribe "单集链接"
+python3 podcast-listener.py --force-asr "单集链接"
+python3 podcast-listener.py --refresh "单集链接"
 python3 podcast-listener.py --resume latest
 python3 podcast-listener.py --rebuild-index
 python3 podcast-listener.py --rebuild-knowledge-index
@@ -105,7 +106,7 @@ python3 podcast-listener.py --archive-only \
   --sync-backend local --sync-destination "$HOME/Nutstore Files/播客归档" "单集链接"
 ```
 
-完整运行默认复用 URL 或单集 ID 匹配的已有转录稿；使用 `--force-transcribe` 强制重转。
+完整运行优先采用通过校验的官方稿，必要时复用同集的合格转录。使用 `--force-asr` 跳过官方稿与旧转录，使用本集音频生成新稿和总结。使用 `--refresh` 重新检查官方来源。强制转录或刷新产物在本次作业下核验，核验通过后索引指向新版报告。旧参数 `--force-transcribe` 仍表示忽略转录缓存。
 拿到链接后会先查找官方 Transcript。优先级依次为：发布方 RSS / Podcasting 2.0
 Transcript、YouTube/Bilibili 人工字幕、平台自动字幕、本地 SenseVoice/Whisper。
 官方文本通过完整性检查后会保存原文件并直接使用，不再下载音频；只有缺失、不完整，
@@ -409,3 +410,47 @@ python3 -m unittest discover -s tests -v
 - 超长文本逐块独立提取证据，合并后只生成一次报告，避免反复重写。
 - 最终报告必须核对引述；没有说话人证据时不得猜测姓名。
 - RSS 有明确目标单集但匹配失败时必须报错，禁止静默使用最新一集。
+
+### 5.0 核心候选入口
+
+在项目目录用 Python 3.10 以上安装。仅处理发布方稿可安装基础命令。YouTube/B 站媒体解析可选 `base`，本地转录请按需安装 `whisper` 或 `sensevoice`，并准备系统的 ffmpeg 和 ffprobe。
+
+```bash
+python -m pip install .
+moc-podcast doctor
+moc-podcast ingest "单集链接" --json
+moc-podcast ingest "单集链接" --force-asr --json
+moc-podcast ingest "单集链接" --deep --json
+moc-podcast summary prepare "RESULT_JSON" --context-window 64000 --output-reserve 4096
+moc-podcast verify "RESULT_JSON" --require-report --json
+moc-podcast library search "关键词"
+```
+
+标准模式直接使用达标的官方稿，保留在线图片和链接。无对齐时间轴的稿件使用编号段落作证。深度模式沿用详细报告和独立审核流程，并归档可用媒体。官方稿和 ASR 的实际选择记录在作业结果中。命令成功取得转录时返回 `awaiting_report`，完成总结核验后为 `completed`。
+
+试装时把 `skills/moc-podcast-ingest` 和 `skills/moc-podcast-library` 复制到隔离 OpenClaw workspace 的 `skills/`，确保该环境的 PATH 能找到 `moc-podcast`。核对 `openclaw skills list --json` 和隔离输出的报告，再决定正式切换。可移除隔离环境中的这两个目录并切回原 CLI，原作业和报告按其生成版本继续验证。
+
+### Apple Silicon 本地 MLX 转录
+
+用原生 arm64 Python 安装 `mlx` 可选依赖，并保证 ffmpeg 和 ffprobe 在 PATH 中。需要本地 Whisper 回退时一并安装 `whisper`。
+
+```bash
+python -m pip install '.[mlx,whisper]'
+moc-podcast doctor
+moc-podcast ingest "单集链接或本地音频" --force-asr --engine mlx --json
+```
+
+MLX 默认使用 `mlx-community/whisper-large-v3-turbo`。首次运行需要下载模型，可通过 `MLX_WHISPER_MODEL` 指定已下载的本地模型目录。转录按约 20 分钟分片，每个边界两侧各保留最多 10 秒上下文。输出还原到单集时间轴并去除重叠重复。少量节目名、嘉宾名和术语可作为热词提示，用 `MLX_ASR_HINTS=0` 关闭。报告 JSON 记录实际使用的引擎、分片数及耗时，MLX 不可用时记录本地 Whisper 回退原因。
+
+默认处理仍优先采用通过校验的官方稿。Groq 云转录实现保存在提交 `5c36ef1` 供日后评估。
+
+### 本地全文检索与复盘
+
+`moc-podcast library search "关键词"` 搜索节目、知识条目和已保存的转录全文。SQLite FTS5 支持长词检索，短词也可匹配。SQLite 不可用时按原文线性检索。用 `moc-podcast library rebuild-knowledge-index` 更新历史资料和手工修改的原文。
+
+```bash
+moc-podcast review "RESULT_JSON"
+moc-podcast review "JOB_ID" --library-dir "播客库目录"
+```
+
+复盘命令生成独立的 HTML 和说话人阅读稿。存在本地音频且原稿时间轴已对齐时，点击时间戳可定位播放。可用 `--audio` 指定同一版本的本地音频。原稿没有确认的说话人身份会在阅读稿中保留为未确认。

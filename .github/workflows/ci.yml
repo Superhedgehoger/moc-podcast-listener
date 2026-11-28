@@ -27,3 +27,7 @@ jobs:
         run: python -m unittest discover -s tests -v
       - name: Validate release metadata
         run: python scripts/check_release.py
+      - name: Smoke test installed command
+        run: |
+          python -m pip install --no-deps .
+          moc-podcast --version

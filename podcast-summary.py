@@ -20,6 +20,8 @@ def main():
     parser.add_argument("--target-tokens", type=int, default=8000)
     parser.add_argument("--synthesis-tokens", type=int, default=24000)
     parser.add_argument("--model")
+    parser.add_argument("--context-window", type=int, help="Model context window in tokens")
+    parser.add_argument("--output-reserve", type=int, default=4096, help="Tokens reserved for output and host instructions")
     args = parser.parse_args()
     try:
         if args.command == "check":
@@ -27,7 +29,14 @@ def main():
             validate_task(task)
             value = {"ok": True, "task": task["id"]}
         elif args.command == "prepare":
-            value = prepare(args.result, args.target_tokens, args.synthesis_tokens, args.model)
+            chunks = args.target_tokens
+            synthesis = args.synthesis_tokens
+            if args.context_window is not None:
+                if args.output_reserve <= 0:
+                    raise ValueError("Output reserve must be positive")
+                available = args.context_window - args.output_reserve
+                chunks, synthesis = min(chunks, available), min(synthesis, available)
+            value = prepare(args.result, chunks, synthesis, args.model)
         elif args.command == "refine":
             if not args.task:
                 parser.error("--task required")

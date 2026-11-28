@@ -6,6 +6,7 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -413,6 +414,140 @@ class PlatformParsingTests(unittest.TestCase):
         download.assert_not_called()
         transcribe.assert_not_called()
         self.assertEqual(metadata["transcription"]["source_kind"], "platform_manual")
+
+    def test_default_refresh_and_force_asr_use_the_expected_source(self) -> None:
+        info = {
+            "id": "fixture", "title": "Episode", "show_title": "Show", "pub_date": "20260804",
+            "url": "https://episode.example/item", "audio_url": "https://cdn.example/audio.mp3",
+            "language": "zh-CN", "duration_minutes": 0.1,
+            "transcripts": [
+                {"url": f"https://cdn.example/{kind}.vtt", "kind": kind,
+                 "type": "text/vtt", "language": "zh"}
+                for kind in ("platform_auto", "platform_manual", "publisher")
+            ],
+        }
+        spoken = "本次音频识别产出的新文本。"
+        asr_result = {"text": spoken, "model": "test-asr", "language": "zh",
+                      "segments": [{"start": 0, "end": 6, "text": spoken}]}
+
+        def fetch(url, output_path, **kwargs):
+            output_path.write_text(fixture("publisher_transcript.vtt"), encoding="utf-8")
+            return {"ok": True, "source_url": url}
+
+        def cache_audio(url, path):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"fake audio")
+            return True
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            "PREFER_PUBLISHER_TRANSCRIPT": "1", "DIARIZATION": "0",
+        }), patch.object(MODULE, "resolve_episode_info", side_effect=lambda _: info.copy()), patch.object(
+            MODULE, "download_http_resource", side_effect=fetch
+        ) as official, patch.object(
+            MODULE, "download_audio", side_effect=cache_audio
+        ) as download, patch.object(
+            MODULE, "get_audio_duration", return_value=0.1
+        ), patch.object(MODULE, "preprocess_audio", return_value=False), patch.object(
+            MODULE, "transcribe_with_fallback", side_effect=[None, asr_result.copy(), asr_result.copy(), asr_result.copy()]
+        ) as asr:
+            root = Path(tmp)
+            cli = ["podcast-listener.py", "--output-dir", tmp, "--shownotes-assets", "online"]
+            jobs = root / ".jobs"
+
+            def run(*args):
+                with patch.object(sys, "argv", [*cli, *args]):
+                    MODULE.cli_entrypoint()
+
+            def job_file(job, name):
+                return MODULE.read_json_object(jobs / job / f"{name}.json")
+
+            run("--job-id", "baseline", info["url"])
+            baseline = job_file("baseline", "result")
+            self.assertEqual(baseline["transcription_source_kind"], "publisher")
+            self.assertEqual(official.call_args.args[0], "https://cdn.example/publisher.vtt")
+            self.assertEqual((baseline["audio_download_calls"], baseline["asr_calls"]), (0, 0))
+            download.assert_not_called()
+            asr.assert_not_called()
+            original_transcript = Path(baseline["transcript_path"])
+            original_text = original_transcript.read_bytes()
+            old_report = Path(baseline["report_path"])
+            old_report.write_text("已有报告", encoding="utf-8")
+            notes = Path(baseline["personal_notes_path"])
+            notes.write_text("已有用户笔记", encoding="utf-8")
+            report_hash = MODULE.file_sha256(old_report)
+
+            run("--job-id", "refresh", "--refresh", info["url"])
+            refreshed = job_file("refresh", "result")
+            self.assertEqual(refreshed["transcript_policy"], "refresh")
+            self.assertEqual(official.call_count, 2)
+
+            official.reset_mock()
+            with self.assertRaisesRegex(ValueError, "ASR 没有产生"):
+                run("--job-id", "force", "--force-asr", "--refresh", info["url"])
+            failed = job_file("force", "status")
+            self.assertEqual(failed["status"], "failed")
+            self.assertIn("没有产生可用转录", failed["error"])
+            self.assertFalse((jobs / "force" / "result.json").exists())
+            self.assertEqual(report_hash, MODULE.file_sha256(old_report))
+
+            run("--resume", "force")
+            forced = job_file("force", "result")
+            self.assertEqual(forced["transcript_policy"], "force_asr")
+            self.assertFalse(forced["reused_transcript"])
+            self.assertEqual((forced["audio_download_calls"], forced["asr_calls"]), (1, 1))
+            self.assertEqual(forced["job_status"], "awaiting_report")
+            self.assertIn(spoken, Path(forced["transcript_path"]).read_text(encoding="utf-8"))
+            self.assertEqual(forced["personal_notes_path"], str(notes))
+            self.assertEqual(notes.read_text(encoding="utf-8"), "已有用户笔记")
+            self.assertEqual(original_text, original_transcript.read_bytes())
+            official.assert_not_called()
+            self.assertEqual(asr.call_count, 2)
+            self.assertTrue(MODULE.verify_result_artifacts(forced)["ok"])
+            self.assertIn(forced["report_path"], Path(forced["instruction_path"]).read_text(encoding="utf-8"))
+
+            run("--resume", "force")
+            self.assertEqual(asr.call_count, 2)
+            self.assertEqual(job_file("force", "status")["status"], "awaiting_report")
+            Path(forced["transcript_path"]).write_text("修改后的转录不得用于旧报告", encoding="utf-8")
+            self.assertTrue(any("evidence file changed" in issue for issue in MODULE.verify_result_artifacts(forced)["errors"]))
+
+            run("--job-id", "old-force", "--force-transcribe", info["url"])
+            self.assertEqual(job_file("old-force", "result")["transcription_source_kind"], "publisher")
+            self.assertEqual(asr.call_count, 2)
+            with patch.dict(os.environ, {"PREFER_PUBLISHER_TRANSCRIPT": "0"}):
+                run("--job-id", "old-asr", "--force-transcribe", info["url"])
+            self.assertEqual(job_file("old-asr", "result")["transcription_source"], "asr")
+            self.assertEqual(official.call_count, 1)
+            self.assertEqual(asr.call_count, 3)
+
+            with patch.object(MODULE, "write_transcript_segments", side_effect=OSError("fixture write failure")):
+                with self.assertRaisesRegex(OSError, "fixture write failure"):
+                    run("--job-id", "force-write", "--force-asr", info["url"])
+            self.assertEqual(asr.call_count, 4)
+            run("--resume", "force-write")
+            recovered = job_file("force-write", "result")
+            self.assertEqual((recovered["audio_download_calls"], recovered["asr_calls"]), (0, 0))
+            self.assertEqual(asr.call_count, 4)
+
+    def test_publisher_failure_tries_platform_manual_before_automatic(self) -> None:
+        info = {"language": "zh", "transcripts": [
+            {"url": f"https://cdn.example/{kind}.vtt", "kind": kind, "type": "text/vtt", "language": "zh"}
+            for kind in ("platform_auto", "platform_manual", "publisher")
+        ]}
+
+        def fetch(url, output_path, **kwargs):
+            if url.endswith("/publisher.vtt"):
+                return {"ok": False, "error": "fixture download failed"}
+            output_path.write_text(fixture("publisher_transcript.vtt"), encoding="utf-8")
+            return {"ok": True}
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(MODULE, "download_http_resource", side_effect=fetch):
+            result = MODULE.load_publisher_transcript(info, Path(tmp), "fixture")
+        self.assertEqual(result["source_kind"], "platform_manual")
+        self.assertEqual(
+            [(attempt["kind"], attempt["result"]) for attempt in info["transcript_attempts"]],
+            [("publisher", "download_failed"), ("platform_manual", "selected")],
+        )
 
     def test_existing_transcript_is_reused(self) -> None:
         info = {

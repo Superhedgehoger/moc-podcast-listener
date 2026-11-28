@@ -15,6 +15,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 from chunk_transcript import budget_chunks
+from moc_podcast.evidence import paragraph_matches, paragraph_quote
 from reference_registry import pack_entries, load_registry, expand_refs, expand_reduction, expand_coverage
 
 PIPELINE_VERSION = 1
@@ -59,6 +60,12 @@ def source(result):
         segments = [{"start": None, "end": None, "text": p} for p in body.split("\n\n") if p.strip()]
     if not segments:
         raise ValueError("No transcript body available")
+    if result.get("workflow_mode") == "standard" and result.get("evidence_mode") == "paragraph":
+        if any(row.get("paragraph") != index or row.get("start") is not None
+               or row.get("end") is not None or not str(row.get("text") or "").strip()
+               for index, row in enumerate(segments, 1)):
+            raise ValueError("Paragraph evidence requires ordered numbered paragraphs without timestamps")
+        return digest({"transcript": transcript, "segments": segments}), segments
     if any(s.get("start") is None or s.get("end") is None for s in segments):
         raise ValueError("Timestamped segments required for verified citations; retain the official transcript and obtain alignment before summary")
     previous = -1.0
@@ -109,10 +116,14 @@ def add_task(state, generation, task_id, kind, payload):
         with Path(task["instruction"]).open("a", encoding="utf-8") as stream:
             stream.write("\nUse ONLY the short reference nodes listed in input leaf_ids for reduction evidence_ids, omissions and report coverage. The hashed registry preserves all original leaf IDs on disk; scripts resolve transitive provenance. Do not read the full registry into your context or invent original IDs. For source lookup use podcast-summary.py locate RESULT --evidence NODE --offset 0 --limit 5 and page only the required sources. A grouped claim does not imply every detail belongs to each original leaf. Knowledge evidence must use specific original source items and their actual segment ranges.\n")
     if kind == "write":
+        paragraph_mode = payload.get("evidence_mode") == "paragraph"
         with Path(task["instruction"]).open("a", encoding="utf-8") as stream:
             stream.write("\nCopy name spellings verbatim from original source text even when ASR looks wrong; mark spelling unverified. Never combine given names and surnames from different spelling variants. An uncertain given name may be omitted.\n")
-            stream.write("\nDirect quotations belong only in 关键引述, one per line as '- [HH:MM:SS]：verbatim text', at least three. No headings or commentary inside that section. Use paraphrases elsewhere. Retrieve the referenced original chunks to verify each quotation and its timestamp. For knowledge evidence also retrieve the original segments; do not infer timestamps from the thematic reduction.\n")
-            stream.write("\nUse only original segment start/end boundaries for ALL report timestamps, rounded to whole seconds; coarse segments do not authorize sentence-level timestamps. Never read Show Notes or source metadata to populate body/resources or correct spellings. Only include URLs actually spoken/written in source segments. If no actionable resources occur, explain this limitation and discuss the named concepts from the transcript without inventing links. References are copied inside this workspace. Do not inspect validator source code or browse outside this task workspace; use the supplied check command and its diagnostics.\n")
+            if paragraph_mode:
+                stream.write("\nUse numbered paragraphs only. In 关键引述 each quotation is '- [段落 N]：verbatim text'. For knowledge evidence use paragraph (integer), kind quote, quote, confidence and speaker. Do not supply start or end. Preserve wording and never invent a time. Use original chunks from locate to confirm each claim.\n")
+            else:
+                stream.write("\nDirect quotations belong only in 关键引述, one per line as '- [HH:MM:SS]：verbatim text', at least three. No headings or commentary inside that section. Use paraphrases elsewhere. Retrieve the referenced original chunks to verify each quotation and its timestamp. For knowledge evidence also retrieve the original segments; do not infer timestamps from the thematic reduction.\n")
+                stream.write("\nUse only original segment start/end boundaries for ALL report timestamps, rounded to whole seconds; coarse segments do not authorize sentence-level timestamps. Never read Show Notes or source metadata to populate body/resources or correct spellings. Only include URLs actually spoken/written in source segments. If no actionable resources occur, explain this limitation and discuss the named concepts from the transcript without inventing links. References are copied inside this workspace. Do not inspect validator source code or browse outside this task workspace; use the supplied check command and its diagnostics.\n")
             stream.write("\nThe result.transcript_path and result.segments_path fields are for the local validator ONLY: do not read them. Obtain source text solely via source_lookup and the returned chunk inside this workspace. On repair, do not regenerate valid sections or echo drafts into chat; make targeted file edits. Keep tool reads bounded and avoid repeatedly reading the full reference documents. A successful run requires all four output files, with output.json written last; a chat response is not a deliverable.\n")
     with Path(task["instruction"]).open("a", encoding="utf-8") as stream:
         stream.write(f'\nBefore returning success, run: python3 "{ROOT / "podcast-summary.py"}" check "{directory / "task.json"}"\nThis checks only your task without changing shared coordinator state. If it fails, repair the reported problem and check once more; otherwise return the error. Chinese characters typically occupy three UTF-8 bytes; do not equate characters with bytes. Never claim a successful write is a successful validation.\n')
@@ -337,6 +348,7 @@ def validate_task(task):
                 if listener().visible_report_chars(sections.get(heading, "")) < minimum:
                     raise ValueError(f"Repair only short/missing section: {heading} (minimum {minimum})")
             segments = read(payload["result"]["segments_path"])
+            paragraph_mode = payload.get("evidence_mode") == "paragraph"
             body_errors = []
             source_text = "\n".join(segment["text"] for segment in segments)
             unknown_names = unseen_proper_names(body, source_text)
@@ -349,17 +361,24 @@ def validate_task(task):
             if re.search(r"Show\s*Notes", body, re.I):
                 body_errors.append("Body refers to Show Notes; use transcript evidence only")
             unavailable = []
-            for stamp in re.findall(r"\b\d{1,3}:\d{2}(?::\d{2})?\b", body):
+            stamp_pattern = r"(?<=\[)\d{1,3}:\d{2}(?::\d{2})?(?=\])" if paragraph_mode else r"\b\d{1,3}:\d{2}(?::\d{2})?\b"
+            for stamp in re.findall(stamp_pattern, body):
                 parts = [int(x) for x in stamp.split(":")]
                 seconds = sum(value * 60 ** index for index, value in enumerate(reversed(parts)))
-                if not boundary_matches(seconds, segments):
+                if paragraph_mode or not boundary_matches(seconds, segments):
                     unavailable.append(stamp)
             if unavailable:
                 body_errors.append("Report timestamps are not original segment boundaries: " + ", ".join(dict.fromkeys(unavailable)))
             quotation_lines = [line for line in sections.get("关键引述", "").splitlines() if line.strip()]
-            if len(quotation_lines) < 3:
-                raise ValueError("At least three source-verified direct quotations required")
+            minimum_quotes = payload.get("minimum_quotes", 3)
+            if len(quotation_lines) < minimum_quotes:
+                raise ValueError(f"At least {'three' if minimum_quotes == 3 else minimum_quotes} source-verified direct quotations required")
             for line in quotation_lines:
+                if paragraph_mode:
+                    match = paragraph_quote(line)
+                    if not match or not paragraph_matches(segments, *match):
+                        body_errors.append("Report quotation must match its original numbered paragraph")
+                    continue
                 match = re.fullmatch(r"\s*- \[(\d{2,}):(\d{2}):(\d{2})\][：:]\s*(.+)", line)
                 if not match or int(match[2]) >= 60 or int(match[3]) >= 60:
                     raise ValueError("Quote format must be - [HH:MM:SS]：verbatim text")
@@ -396,6 +415,8 @@ def validate_task(task):
                 raise ValueError("Knowledge: " + "; ".join(validation["errors"]))
             for insight in read(directory / "knowledge.draft.json").get("insights", []):
                 for item in insight.get("evidence", []):
+                    if paragraph_mode:
+                        continue
                     if not all(boundary_matches(float(item[key]), segments) for key in ("start", "end")):
                         raise ValueError("Knowledge timestamp must use original segment boundaries")
                     if item.get("kind", "quote") == "quote" and not quote_matches(item["quote"], float(item["start"]), float(item["end"]), segments):
@@ -533,12 +554,15 @@ def status(result_path):
             references.mkdir(parents=True, exist_ok=True)
             for name in ("report-workflow.md", "knowledge-workflow.md", "low-context-workflow.md"):
                 shutil.copy2(ROOT / "references" / name, references / name)
+            mode = result.get("workflow_mode")
+            evidence_mode = result.get("evidence_mode")
             payload = {
                 **registered_payload(entries, generation, "write"),
                 "result": {key: result[key] for key in ("transcript_path", "segments_path")},
                 "source_type": episode.get("source"),
-                "duration_minutes": duration, "section_minimums": listener().report_section_minimums(duration),
-                "semantic_review_required": True,
+                "duration_minutes": duration, "section_minimums": listener().report_section_minimums(duration, mode),
+                **({"evidence_mode": evidence_mode, "minimum_quotes": 1} if mode == "standard" else {}),
+                "semantic_review_required": evidence_mode != "paragraph" or bool(result.get("require_semantic_review")),
                 "part_retry_contract": "independent_parts_v1",
                 "writer_prompt_version": "chinese_markdown_v6",
                 "coverage_worker_contract": "scoped_body_coverage_v2",
@@ -669,7 +693,11 @@ def assemble(result_path):
     header = f"# {'课程转录总结' if episode.get('source') == 'local_media' else '播客代听报告'}\n\n> 转录总结日期：{datetime.now().astimezone():%Y-%m-%d}\n\n## 基本信息\n\n| 字段 | 内容 |\n| --- | --- |\n"
     for label, value in (("节目", episode.get("show_title")), ("标题", episode.get("title")), ("链接", episode.get("url")), ("发布日期", episode.get("pub_date")), ("音频时长", episode.get("duration_minutes")), ("转录引擎", metadata.get("transcription", {}).get("model"))):
         header += f"| {label} | {cell(value)} |\n"
-    header += "\n> 引述时间采用原始转录片段起点，未额外推算句内起点；精度以原始分段为准。\n"
+    paragraph_mode = result.get("evidence_mode") == "paragraph"
+    if paragraph_mode:
+        header += "\n> 本稿以转录段落编号定位原话，来源无已对齐的音频时间轴。\n"
+    else:
+        header += "\n> 引述时间采用原始转录片段起点，精度以原始分段为准。\n"
     archive = result.get("shownotes_archive") or {}
     notes = Path(archive["markdown_path"]) if archive.get("markdown_path") else None
     shownotes = rebase_markdown(notes.read_text(encoding="utf-8"), notes.parent, report.parent) if notes else "未提供 Show Notes。"
@@ -682,11 +710,13 @@ def assemble(result_path):
             shownotes += f"\n\n### 图片归档说明\n\n{failed} 张图片未能归档到本地；在线地址及失败原因见[图片清单](<{os.path.relpath(archive['manifest_path'], report.parent)}>)。\n"
     transcription = metadata.get("transcription", {})
     source_kind = transcription.get("source_kind")
-    provenance = {"publisher": "发布方提供的 Transcript", "platform_manual": "平台人工字幕", "platform_auto": "平台自动字幕"}.get(source_kind, "发布方或平台 Transcript")
+    provenance = {"publisher": "发布方提供的 Transcript", "platform_manual": "平台人工字幕", "platform_auto": "平台自动字幕", "cross_platform_manual": "另一平台的人工字幕"}.get(source_kind, "发布方或平台 Transcript")
     if transcription.get("source") != "publisher_transcript":
         provenance = "音频自动转录（ASR）"
     footer = f"\n\n## 转录稿\n\n来源：{provenance}。独立转录稿保留原文和可用时间戳；说话人和识别误差以原始资料为准。\n\n"
-    for label, key in (("独立转录稿", "transcript_path"), ("时间戳分段", "segments_path"), ("SRT 字幕", "srt_path"), ("WebVTT 字幕", "vtt_path"), ("章节数据", "chapters_path")):
+    for label, key in (("独立转录稿", "transcript_path"), ("段落原文" if paragraph_mode else "时间戳分段", "segments_path"), ("SRT 字幕", "srt_path"), ("WebVTT 字幕", "vtt_path"), ("章节数据", "chapters_path")):
+        if paragraph_mode and key in {"srt_path", "vtt_path"}:
+            continue
         if result.get(key):
             footer += f"- [{label}](<{os.path.relpath(result[key], report.parent)}>)\n"
     rendered = header + "\n" + body.strip() + "\n\n## Show Notes\n\n" + shownotes + footer

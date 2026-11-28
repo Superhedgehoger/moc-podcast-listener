@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "moc-podcast"
+dynamic = ["version"]
+description = "Local-first podcast transcription and evidence workflows"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {file = "LICENSE"}
+dependencies = []
+
+[project.optional-dependencies]
+base = ["yt-dlp>=2025.1.0"]
+whisper = ["faster-whisper>=1.0.0", "openai-whisper>=20240930"]
+sensevoice = ["funasr>=1.1.5", "modelscope>=1.15.0", "torch>=2.0.0", "torchaudio>=2.0.0", "silero-vad>=5.0"]
+diarization = ["pyannote.audio>=4.0"]
+storage = ["boto3>=1.35"]
+mlx = ["mlx-whisper>=0.4.3; platform_system == 'Darwin' and platform_machine == 'arm64'"]
+
+[project.scripts]
+moc-podcast = "moc_podcast.cli:main"
+
+[tool.setuptools]
+packages = ["moc_podcast"]
+
+[tool.setuptools.dynamic]
+version = {attr = "version.__version__"}

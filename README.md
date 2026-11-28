@@ -2,24 +2,6 @@
 
 [简体中文](README.zh-CN.md) | [English](README.en.md)
 
-## v4.17.0: Small-Context Summaries / 小上下文总结
-
-Trial writers now support resumable `--max-dispatches` / `--max-seconds` slices
-and read-only `--preflight-only` inspection. 暂停保留缓存和失败台账，不代表报告完成。
-See [workflow details](references/low-context-workflow.md); full-episode release acceptance is still pending.
-
-New transcription results carry `summary_workflow_version=1`. The main session
-coordinates disk-backed `prepare/status/start/fail/assemble` tasks; independent
-host workers (`sessions_spawn` or equivalent) use the current model at concurrency
-2. No whole transcript is loaded into the main session. Keep the quick overview
-and all detailed report sections; Show Notes remain archival, not summary evidence.
-
-新版本保留详细报告、个人笔记和默认音频保留行为。旧结果无版本字段时继续兼容，
-不会自动重做历史报告；新结果装配后须通过 `--verify ... --require-report`，
-其中额外调用 `validate_workflow` 核验磁盘证据链。
-升级和恢复步骤见 [小上下文工作流 / Workflow](references/low-context-workflow.md)。
-模拟测试不等于真实模型验证：fixture/simulated checks are not live host/model runs.
-
 A local-first podcast and course workflow for media resolution, audio-only
 transcription, timestamped transcripts, and durable source archiving.
 
@@ -37,6 +19,15 @@ preserve what they heard without repeatedly scrubbing through the audio.
 带时间戳的转录稿、SRT/WebVTT 字幕、Show Notes 图文与章节归档，以及可供 Agent 总结的可靠输入。
 它适合经常听长播客、需要检索观点、核对引述、整理知识或保存节目资料的人，
 能明显减少下载、转录、复制链接和手工归档的重复劳动。
+
+
+## Command-line preview / 命令行预览
+
+The image shows formatted output from `python3 podcast-listener.py --help`; it is not a transcription demo.
+
+下图为命令行帮助的实际输出，经排版展示；并非转录效果演示。
+
+![MOC Podcast Listener 命令行帮助输出](docs/images/cli-help.png)
 
 ## 中文简介
 

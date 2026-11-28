@@ -17,7 +17,7 @@ Use the bundled scripts for deterministic retrieval, transcription, Show Notes a
 python3 "<skill-directory>/podcast-listener.py" "EPISODE_URL_OR_SEARCH_TERMS"
 ```
 
-After resolving a link, the script must look for an official transcript before downloading audio. The priority is publisher/Podcasting 2.0 transcript, platform manual captions, platform automatic captions, then local ASR. A usable official source is saved under the episode package and used directly; audio is downloaded only when official text is unavailable, incomplete, or explicitly needed for diarization. The script writes a readable transcript, timestamp segments, SRT and WebVTT subtitles, metadata, optional Podcasting 2.0 chapters, archived Show Notes, a media manifest, persistent job state, a draft `knowledge.json`, a protected `我的笔记.md`, and an `Agent任务指令.txt` file. Follow the generated instruction file to finish both the report and structured knowledge.
+After resolving a link, the script checks official transcripts before downloading audio and directly uses a qualified source. The priority is publisher/Podcasting 2.0 transcript, platform manual captions, platform automatic captions, then local ASR. A usable official source is saved under the episode package and used directly; audio is downloaded only when official text is unavailable, incomplete, or explicitly needed for diarization. The script writes a readable transcript, timestamp segments, SRT and WebVTT subtitles, metadata, optional Podcasting 2.0 chapters, archived Show Notes, a media manifest, persistent job state, a draft `knowledge.json`, a protected `我的笔记.md`, and an `Agent任务指令.txt` file. Follow the generated instruction file to finish both the report and structured knowledge.
 
 Human-facing folders stay minimal: `转录稿/` contains only readable transcript
 text and `总结稿/` contains reports. Treat files under
@@ -35,13 +35,14 @@ Use fast modes when a full ASR run is unnecessary:
 ```bash
 python3 "<skill-directory>/podcast-listener.py" --resolve-only "EPISODE_INPUT"
 python3 "<skill-directory>/podcast-listener.py" --archive-only "EPISODE_INPUT"
-python3 "<skill-directory>/podcast-listener.py" --force-transcribe "EPISODE_INPUT"
+python3 "<skill-directory>/podcast-listener.py" --force-asr "EPISODE_INPUT"
+python3 "<skill-directory>/podcast-listener.py" --refresh "EPISODE_INPUT"
 python3 "<skill-directory>/podcast-listener.py" --resume latest
 python3 "<skill-directory>/podcast-listener.py" --rebuild-index
 python3 "<skill-directory>/podcast-listener.py" --rebuild-knowledge-index
 ```
 
-Full runs reuse a matching existing transcript by default.
+For requests such as “强制转录后总结” or “重新听音频再总结”, pass `--force-asr`: use the current episode audio and continue only with the newly generated transcript from this job. If audio retrieval or ASR fails, report the reason and job ID. Resume via `--resume JOB_ID`. Use `--refresh` to check for updated official sources. Existing jobs retain the source strategy that was recorded when they were created.
 Every non-resolve run creates `.jobs/<job-id>/job.json`, `status.json`, and `result.json` under the output directory. A finished transcript remains `awaiting_report`; it is not a completed podcast task until the report is written and verified.
 
 Use these environment variables only when needed:

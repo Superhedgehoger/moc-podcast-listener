@@ -527,6 +527,8 @@ def writer_config(payload, config):
 
 
 def run_writer(task, model, config, timeout):
+    if read(task["input"]).get("evidence_mode") == "paragraph":
+        raise ValueError("Dispatch the paragraph writer as an independent host session using its task.md")
     with writer_config(read(task["input"]), config) as private:
         return _run_writer(task, model, private, timeout)
 
